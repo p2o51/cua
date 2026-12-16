@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 [features]
-default = ["yaml", "rego", "script"]
+default = ["yaml", "rego", "script", "decision"]
 yaml = ["dep:regex"]
 rego = ["dep:regorus"]
 # `run_script` tool: an embedded QuickJS engine (rquickjs and quickjs-ng,
@@ -14,11 +14,15 @@ rego = ["dep:regorus"]
 # offered unless the operator turns it off at runtime. Without this feature
 # the tool is not offered at all.
 script = ["dep:rquickjs"]
+# Gemini Decision 2 fast-path multi-step intent tools (`run_intent_plan`,
+# `resume_intent_plan`, `decide_window`, `get_intent_trace`).
+decision = ["dep:cua-decision"]
 # OS credential-store history key provider (Linux Secret Service, Windows Credential Manager).
 keyring = ["dep:keyring"]
 
 [dependencies]
 cua-driver-contract = { path = "../cua-driver-contract" }
+cua-decision = { path = "../cua-decision", optional = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 # `unbounded_depth` lets the CDP reader accept deep DOM replies under its own bound.

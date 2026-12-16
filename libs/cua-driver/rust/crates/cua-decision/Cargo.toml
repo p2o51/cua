@@ -1,0 +1,21 @@
+[package]
+name = "cua-decision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Gemini Decision 2 fast-path grounding, gating, and multi-step batching engine for Cua Driver"
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = "0.1"
+base64 = { workspace = true }
+image = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+ureq = { version = "3", features = ["json"] }
+uuid = { workspace = true }

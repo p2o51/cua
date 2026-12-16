@@ -685,11 +685,14 @@ impl Plan {
                 // not hold up the batch for the cursor glide or the full
                 // window-change report. The last step keeps them: it reports
                 // what the batch left open.
-                let pacing = if index + 1 < total {
-                    crate::step_pacing::StepPacing::Batched
-                } else {
-                    crate::step_pacing::StepPacing::Single
-                };
+                let pacing =
+                    if crate::step_pacing::current() == crate::step_pacing::StepPacing::Turbo {
+                        crate::step_pacing::StepPacing::Turbo
+                    } else if index + 1 < total {
+                        crate::step_pacing::StepPacing::Batched
+                    } else {
+                        crate::step_pacing::StepPacing::Single
+                    };
                 crate::step_pacing::scope(
                     pacing,
                     run_step(

@@ -40,6 +40,11 @@ pub const BATCH_GLIDE_WAIT: Duration = Duration::from_millis(120);
 /// is reported on the next action's result.
 pub const BATCH_REPORT_WINDOW: Duration = Duration::from_millis(100);
 
+/// Turbo pacing (used by Decision 2 intent plans): zero glide wait and zero
+/// report wait; the cursor animation and focus-steal watch still run detached.
+pub const TURBO_GLIDE_WAIT: Duration = Duration::ZERO;
+pub const TURBO_REPORT_WINDOW: Duration = Duration::ZERO;
+
 /// The role of the action being dispatched within the current tool call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StepPacing {
@@ -48,6 +53,8 @@ pub enum StepPacing {
     Single,
     /// A step that another step follows: shortened waits.
     Batched,
+    /// Decision 2 fast-path step: zero glide wait and zero report wait.
+    Turbo,
 }
 
 tokio::task_local! {
@@ -87,6 +94,7 @@ pub fn glide_wait_limit(direct: Duration) -> Duration {
     match current() {
         StepPacing::Single => direct,
         StepPacing::Batched => direct.min(BATCH_GLIDE_WAIT),
+        StepPacing::Turbo => direct.min(TURBO_GLIDE_WAIT),
     }
 }
 
@@ -96,6 +104,7 @@ pub fn report_window(direct: Duration) -> Duration {
     match current() {
         StepPacing::Single => direct,
         StepPacing::Batched => direct.min(BATCH_REPORT_WINDOW),
+        StepPacing::Turbo => direct.min(TURBO_REPORT_WINDOW),
     }
 }
 

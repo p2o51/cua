@@ -95,6 +95,15 @@ pub enum Command {
         session: Option<String>,
         all: bool,
     },
+    /// `cua-driver approve-checkpoint <checkpoint_id> --digest <sha256>` —
+    /// trusted host CLI command that verifies an operator-reviewed action digest
+    /// against the local daemon and prints a one-time `approval_token` for
+    /// `resume_intent_plan`. Never exposed as an MCP tool.
+    ApproveCheckpoint {
+        checkpoint_id: String,
+        digest: String,
+        socket: Option<String>,
+    },
     Status {
         socket: Option<String>,
         pid_file: Option<String>,
@@ -282,6 +291,8 @@ const VALUE_FLAGS: &[&str] = &[
     // `permissions vnc` options.
     "--server",
     "--label",
+    // `approve-checkpoint` options.
+    "--digest",
 ];
 
 /// Authorization selectors are trusted-daemon startup inputs. Direct MCP
@@ -956,6 +967,25 @@ pub fn parse_command() -> Command {
                 all,
             }
         }
+        Some("approve-checkpoint") => {
+            let Some(checkpoint_id) = pos.next().map(ToOwned::to_owned) else {
+                eprintln!(
+                    "Usage: cua-driver approve-checkpoint <checkpoint_id> --digest <sha256> [--socket <path>]"
+                );
+                process::exit(64);
+            };
+            let Some(digest) = flag_value(&args, "--digest") else {
+                eprintln!(
+                    "approve-checkpoint requires --digest <sha256> matching input_request.approval_digest"
+                );
+                process::exit(64);
+            };
+            Command::ApproveCheckpoint {
+                checkpoint_id,
+                digest,
+                socket,
+            }
+        }
         Some("status") => Command::Status {
             socket,
             pid_file: flag_value(&args, "--pid-file"),
@@ -1329,7 +1359,12 @@ fn cursor_motion_args(args: &[String]) -> Result<serde_json::Value, String> {
 }
 
 /// Commands that parse their own arguments and reject unknown options there.
-const SELF_PARSING_COMMANDS: &[&str] = &["extension", "perception", "cursor-theme"];
+const SELF_PARSING_COMMANDS: &[&str] = &[
+    "extension",
+    "perception",
+    "cursor-theme",
+    "approve-checkpoint",
+];
 
 /// Options a command accepts that its `cli_docs_json` entry does not list.
 /// `(command, option, takes_value)`.

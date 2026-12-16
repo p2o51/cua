@@ -1388,6 +1388,21 @@ async fn serve_claimed_socket(
                                     (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
                                 ).await;
                             }
+                            "call_stream" => {
+                                handle_call_stream(&reg, req, &mut writer).await;
+                            }
+                            "decision_approve" => {
+                                let resp = handle_decision_approve(&req);
+                                let _ = writer.write_all(
+                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
+                                ).await;
+                            }
+                            "decision_cancel" => {
+                                let resp = handle_decision_cancel(&req);
+                                let _ = writer.write_all(
+                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
+                                ).await;
+                            }
                             "trusted_session_begin" => {
                                 let resp = if !trusted_host_connection {
                                     DaemonResponse::err(
@@ -2197,6 +2212,21 @@ async fn serve_claimed_socket(
                             }
                             "call" => {
                                 let resp = invoke_daemon_tool(&reg, req).await;
+                                let _ = writer.write_all(
+                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
+                                ).await;
+                            }
+                            "call_stream" => {
+                                handle_call_stream(&reg, req, &mut writer).await;
+                            }
+                            "decision_approve" => {
+                                let resp = handle_decision_approve(&req);
+                                let _ = writer.write_all(
+                                    (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
+                                ).await;
+                            }
+                            "decision_cancel" => {
+                                let resp = handle_decision_cancel(&req);
                                 let _ = writer.write_all(
                                     (serde_json::to_string(&resp).unwrap() + "\n").as_bytes()
                                 ).await;
@@ -3192,6 +3222,148 @@ pub fn run_sessions_list_cmd(socket_path: &str, json: bool) {
 
 /// Revoke one authorization/session scope or every live scope. This local
 /// control is intentionally deny-only and never accepts a grant token.
+fn handle_decision_approve(req: &DaemonRequest) -> DaemonResponse {
+    let cp_id = req
+        .args
+        .as_ref()
+        .and_then(|v| v.get("checkpoint_id"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let digest = req
+        .args
+        .as_ref()
+        .and_then(|v| v.get("approval_digest"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if cp_id.is_empty() || digest.is_empty() {
+        return DaemonResponse::err(
+            "decision_approve requires checkpoint_id and approval_digest",
+            64,
+        );
+    }
+    match cua_driver_core::decision_tools::approve_checkpoint_by_digest(cp_id, digest) {
+        Ok(val) => DaemonResponse::ok(val),
+        Err(err) => DaemonResponse::err(err, 1),
+    }
+}
+
+fn handle_decision_cancel(req: &DaemonRequest) -> DaemonResponse {
+    let request_id = req
+        .args
+        .as_ref()
+        .and_then(|v| v.get("request_id"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let session = req.session_id.as_deref().unwrap_or("");
+    if request_id.is_empty() {
+        return DaemonResponse::err("decision_cancel requires request_id", 64);
+    }
+    let matched = cua_driver_core::decision_tools::trigger_cancellation(session, request_id);
+    DaemonResponse::ok(serde_json::json!({
+        "cancelled": matched,
+        "request_id": request_id,
+    }))
+}
+
+async fn handle_call_stream<W: tokio::io::AsyncWrite + Unpin>(
+    reg: &std::sync::Arc<crate::sdk_adapter::SdkAdapter>,
+    mut req: DaemonRequest,
+    writer: &mut W,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let request_id = req
+        .args
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|obj| obj.remove("__mcp_request_id"))
+        .and_then(|v| v.as_str().map(ToOwned::to_owned));
+    let session_key = req.session_id.clone().unwrap_or_default();
+    let cancel_flag = request_id
+        .as_deref()
+        .map(|rid| cua_driver_core::decision_tools::register_cancellation(&session_key, rid));
+    let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let ctx = cua_driver_core::decision_tools::DecisionExecutionContext {
+        progress_tx: Some(prog_tx),
+        cancel_flag,
+    };
+    let tool_fut = cua_driver_core::decision_tools::with_execution_context(
+        ctx,
+        invoke_daemon_tool(reg, req),
+    );
+    tokio::pin!(tool_fut);
+
+    let resp = loop {
+        tokio::select! {
+            biased;
+            maybe_ev = prog_rx.recv() => {
+                if let Some(ev) = maybe_ev {
+                    let frame = cua_driver_core::decision_tools::progress_event_wire_json(&ev);
+                    let line = format!("{}\n", serde_json::to_string(&frame).unwrap_or_default());
+                    let _ = writer.write_all(line.as_bytes()).await;
+                    let _ = writer.flush().await;
+                }
+            }
+            result = &mut tool_fut => {
+                break result;
+            }
+        }
+    };
+
+    // Drain any final progress events queued before completion.
+    while let Ok(ev) = prog_rx.try_recv() {
+        let frame = cua_driver_core::decision_tools::progress_event_wire_json(&ev);
+        let line = format!("{}\n", serde_json::to_string(&frame).unwrap_or_default());
+        let _ = writer.write_all(line.as_bytes()).await;
+    }
+    if let Some(rid) = request_id.as_deref() {
+        cua_driver_core::decision_tools::unregister_cancellation(&session_key, rid);
+    }
+    let _ = writer
+        .write_all((serde_json::to_string(&resp).unwrap() + "\n").as_bytes())
+        .await;
+    let _ = writer.flush().await;
+}
+
+/// CLI handler for `cua-driver approve-checkpoint <checkpoint_id> --digest <digest>`.
+/// Speaks directly over the private daemon socket (never exposed as an MCP tool).
+pub fn run_approve_checkpoint_cmd(socket_path: &str, checkpoint_id: &str, digest: &str) {
+    let request = DaemonRequest {
+        method: "decision_approve".to_owned(),
+        name: None,
+        args: Some(serde_json::json!({
+            "checkpoint_id": checkpoint_id,
+            "approval_digest": digest,
+        })),
+        session_id: None,
+        observation_origin: Some(ToolObservationOrigin::Direct),
+        client_kind: Some(cua_driver_core::daemon::DaemonClientKind::Cli),
+    };
+    match send_request(socket_path, &request) {
+        Ok(response) if response.ok => {
+            let result = response.result.unwrap_or_default();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string())
+            );
+        }
+        Ok(response) => {
+            eprintln!(
+                "{}",
+                response
+                    .error
+                    .unwrap_or_else(|| "checkpoint approval failed".to_owned())
+            );
+            std::process::exit(response.exit_code.unwrap_or(1));
+        }
+        Err(error) => {
+            eprintln!("cua-driver approve-checkpoint: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
 pub fn run_revoke_cmd(socket_path: &str, session: Option<&str>, all: bool) {
     let request = DaemonRequest {
         method: "revoke_authorization".to_owned(),

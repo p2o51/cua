@@ -916,6 +916,7 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "get_recording_state"
         | "check_for_update"
         | "get_guide"
+        | "get_intent_trace"
         | "health_report"
         | "probe" => RiskClass::R0,
 
@@ -937,6 +938,8 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "set_value"
         | "run_steps"
         | "run_script"
+        | "run_intent_plan"
+        | "resume_intent_plan"
         | "invoke_menu"
         | "launch_app"
         | "bring_to_front"
@@ -961,6 +964,7 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "check_permissions"
         | "get_accessibility_tree"
         | "verify_state"
+        | "decide_window"
         | "set_config"
         | "agent_display"
         | "start_recording"

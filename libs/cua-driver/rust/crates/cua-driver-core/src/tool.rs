@@ -1116,6 +1116,10 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         "replay_trajectory" => &["recording.replay"],
         "run_steps" => &["input.batch"],
         "run_script" => &["input.script"],
+        "run_intent_plan" => &["input.batch"],
+        "resume_intent_plan" => &["input.batch"],
+        "decide_window" => &["screen.read"],
+        "get_intent_trace" => &["driver.guide"],
         "install_ffmpeg" => &["recording.install_dependency"],
         "install_extension" => &["extension.install"],
 
@@ -1694,7 +1698,9 @@ impl ToolRegistry {
 
     pub fn register(&mut self, tool: Box<dyn Tool>) {
         let name = tool.def().name.clone();
-        self.order.push(name.clone());
+        if !self.tools.contains_key(&name) {
+            self.order.push(name.clone());
+        }
         self.tools.insert(name, tool);
     }
 
@@ -1787,6 +1793,41 @@ impl ToolRegistry {
         }
         #[cfg(not(feature = "script"))]
         tracing::debug!("run_script not offered: built without the `script` engine feature");
+        #[cfg(feature = "decision")]
+        if crate::decision_tools::enabled() {
+            self.register_decision_tools();
+        }
+    }
+
+    /// Register the Gemini Decision 2 fast-path MCP tools (`run_intent_plan`,
+    /// `resume_intent_plan`, `decide_window`, `get_intent_trace`).
+    #[cfg(feature = "decision")]
+    pub fn register_decision_tools(&mut self) {
+        self.register_decision_tools_with_provider(
+            crate::decision_tools::DecisionClientProvider::from_env_lazy(),
+        );
+    }
+
+    /// Register Decision 2 MCP tools with an explicit [`DecisionClientProvider`]
+    /// (used by tests to inject a mock Decision 2 client).
+    #[cfg(feature = "decision")]
+    pub fn register_decision_tools_with_provider(
+        &mut self,
+        provider: crate::decision_tools::DecisionClientProvider,
+    ) {
+        self.register(Box::new(crate::decision_tools::RunIntentPlanTool::new(
+            self.replay_registry.clone(),
+            provider.clone(),
+        )));
+        self.register(Box::new(crate::decision_tools::ResumeIntentPlanTool::new(
+            self.replay_registry.clone(),
+            provider.clone(),
+        )));
+        self.register(Box::new(crate::decision_tools::DecideWindowTool::new(
+            self.replay_registry.clone(),
+            provider,
+        )));
+        self.register(Box::new(crate::decision_tools::GetIntentTraceTool));
     }
 
     /// Register the `run_script` tool, which, like
@@ -2699,6 +2740,8 @@ impl ToolRegistry {
                     | "replay_trajectory"
                     | "run_steps"
                     | "run_script"
+                    | "run_intent_plan"
+                    | "resume_intent_plan"
                     | "start_session"
                     | "end_session"
             );

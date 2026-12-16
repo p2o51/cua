@@ -325,14 +325,14 @@ where
     F: Future<Output = anyhow::Result<DaemonSession>>,
 {
     let mut lines = reader.lines();
+    let mut pending_stdin: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut session_observed = false;
     let mut protocol_session = ProtocolSession::default();
 
     loop {
-        // next_line is cancellation safe: losing control in the middle of
-        // a JSON frame must not discard its prefix. Prefer EOF over a queued
-        // request so it never gets dispatched under an ended identity.
-        let line = if let Some(control) = &mut session.control {
+        let line = if let Some(queued) = pending_stdin.pop_front() {
+            Some(queued)
+        } else if let Some(control) = &mut session.control {
             tokio::select! {
                 biased;
                 () = control => {
@@ -357,7 +357,11 @@ where
                 Response::parse_error()
             }
             Ok(req) if req.is_notification() => {
-                // Notifications are intentionally dropped by the stdio adapter.
+                if req.method == "notifications/cancelled" {
+                    if let Some(cancel_id) = extract_cancelled_request_id(&req) {
+                        send_cancel_to_daemon_async(socket_path, &session.id, cancel_id);
+                    }
+                }
                 continue;
             }
             Ok(mut req) => 'request: {
@@ -422,15 +426,50 @@ where
                     })
                     .flatten();
                 let id = req.id.clone().unwrap_or(serde_json::Value::Null);
-                let mut response = handle_proxy_request(
-                    req,
-                    id,
-                    socket_path,
-                    cached_tools_list,
-                    session_id,
-                    daemon_observes_tool_calls,
-                )
-                .await;
+                let streaming_decision_call = req.method == "tools/call"
+                    && req.tool_call().ok().is_some_and(|c| {
+                        matches!(c.name.as_str(), "run_intent_plan" | "resume_intent_plan")
+                    });
+                let mut response = if streaming_decision_call {
+                    #[cfg(unix)]
+                    {
+                        handle_streaming_proxy_tool_call(
+                            req,
+                            id,
+                            era,
+                            socket_path,
+                            cached_tools_list,
+                            session_id,
+                            daemon_observes_tool_calls,
+                            &mut lines,
+                            &mut writer,
+                            &mut pending_stdin,
+                        )
+                        .await
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        handle_proxy_request(
+                            req,
+                            id,
+                            socket_path,
+                            cached_tools_list,
+                            session_id,
+                            daemon_observes_tool_calls,
+                        )
+                        .await
+                    }
+                } else {
+                    handle_proxy_request(
+                        req,
+                        id,
+                        socket_path,
+                        cached_tools_list,
+                        session_id,
+                        daemon_observes_tool_calls,
+                    )
+                    .await
+                };
                 if text_only {
                     cua_driver_core::text_only::strip_images(&mut response);
                 }
@@ -957,6 +996,221 @@ async fn forward_tool_call(
         id,
         daemon_response_to_tool_result(&name, resp, output_schema.as_ref()),
     )
+}
+
+fn json_id_to_string(id: &serde_json::Value) -> String {
+    match id {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+fn extract_cancelled_request_id(req: &Request) -> Option<String> {
+    req.params
+        .as_ref()
+        .and_then(|p| p.get("requestId"))
+        .map(json_id_to_string)
+        .filter(|s| !s.is_empty() && s != "null")
+}
+
+fn send_cancel_to_daemon_async(socket_path: &str, session_id: &str, request_id: String) {
+    let socket = socket_path.to_owned();
+    let session = session_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _ = send_request(
+            &socket,
+            &DaemonRequest {
+                method: "decision_cancel".into(),
+                name: None,
+                args: Some(serde_json::json!({"request_id": request_id})),
+                session_id: Some(session),
+                observation_origin: None,
+                client_kind: None,
+            },
+        );
+    });
+}
+
+/// Stream a `run_intent_plan` / `resume_intent_plan` tool call over the daemon's
+/// async Unix socket so real MCP `notifications/progress` frames flush to stdout
+/// immediately and incoming `notifications/cancelled` (or stdin EOF disconnect)
+/// preempts execution mid-flight (Codex C12).
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+async fn handle_streaming_proxy_tool_call<R, W>(
+    req: Request,
+    id: serde_json::Value,
+    era: mcp_wire::ProtocolEra,
+    socket_path: &str,
+    cached_tools_list: &serde_json::Value,
+    session_id: &str,
+    daemon_observes_tool_calls: bool,
+    stdin_lines: &mut tokio::io::Lines<R>,
+    stdout_writer: &mut W,
+    pending_stdin: &mut std::collections::VecDeque<String>,
+) -> Response
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let progress_token = req
+        .params
+        .as_ref()
+        .and_then(|p| p.get("_meta"))
+        .and_then(|m| m.get("progressToken"))
+        .cloned();
+    let req_id_str = json_id_to_string(&id);
+
+    let mut call = match req.tool_call() {
+        Ok(c) => c,
+        Err(e) => return Response::error(id, -32602, format!("Invalid params: {e}")),
+    };
+    cua_driver_contract::window_id::normalize_window_id_args(&mut call.args);
+    if let Err(error) = authorize_tool_call(&call.name, &call.args) {
+        let resp = proxy_tool_result_response(
+            id,
+            cua_driver_core::mcp_result::conforming_proxy_tool_result(
+                &call.name,
+                cua_driver_core::mcp_result::tool_error_result(
+                    error.to_string(),
+                    serde_json::json!({"code": "permission_denied"}),
+                ),
+                proxy_output_schema(cached_tools_list, &call.name),
+            ),
+        );
+        return mcp_wire::finish_response(era, "tools/call", resp);
+    }
+
+    cua_driver_core::tool_args::sanitize_reserved_args(&mut call.args);
+    if let Some(obj) = call.args.as_object_mut() {
+        obj.insert(
+            "__mcp_request_id".into(),
+            serde_json::Value::String(req_id_str.clone()),
+        );
+    }
+
+    let daemon_req = DaemonRequest {
+        method: "call_stream".into(),
+        name: Some(call.name.clone()),
+        args: Some(call.args),
+        session_id: Some(session_id.to_owned()),
+        observation_origin: daemon_observes_tool_calls.then_some(ToolObservationOrigin::McpProxy),
+        client_kind: None,
+    };
+
+    let stream = match tokio::net::UnixStream::connect(socket_path).await {
+        Ok(s) => s,
+        Err(e) => {
+            return Response::error(
+                id,
+                -32603,
+                format!("daemon transport error forwarding `{}`: {e}", call.name),
+            );
+        }
+    };
+    let (sock_r, mut sock_w) = stream.into_split();
+    let payload = format!("{}\n", serde_json::to_string(&daemon_req).unwrap_or_default());
+    if let Err(e) = sock_w.write_all(payload.as_bytes()).await {
+        return Response::error(
+            id,
+            -32603,
+            format!("daemon write error forwarding `{}`: {e}", call.name),
+        );
+    }
+    let _ = sock_w.flush().await;
+
+    let mut sock_lines = BufReader::new(sock_r).lines();
+    let mut stdin_eof = false;
+    let output_schema = proxy_output_schema(cached_tools_list, &call.name).cloned();
+
+    let daemon_resp = loop {
+        tokio::select! {
+            biased;
+            sock_res = sock_lines.next_line() => {
+                match sock_res {
+                    Ok(Some(raw_line)) => {
+                        let trimmed = raw_line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                            if val.get("__cua_progress__") == Some(&serde_json::Value::Bool(true)) {
+                                if let Some(tok) = &progress_token {
+                                    let notif = serde_json::json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "notifications/progress",
+                                        "params": {
+                                            "progressToken": tok,
+                                            "progress": val.get("progress").cloned().unwrap_or(serde_json::json!(0)),
+                                            "message": val.get("message").cloned().unwrap_or(serde_json::json!("")),
+                                        }
+                                    });
+                                    if let Ok(s) = serde_json::to_string(&notif) {
+                                        let _ = stdout_writer.write_all(s.as_bytes()).await;
+                                        let _ = stdout_writer.write_all(b"\n").await;
+                                        let _ = stdout_writer.flush().await;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                        match serde_json::from_str::<DaemonResponse>(trimmed) {
+                            Ok(r) => break r,
+                            Err(e) => {
+                                return Response::error(
+                                    id,
+                                    -32603,
+                                    format!("invalid daemon response for `{}`: {e}", call.name),
+                                );
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        return Response::error(
+                            id,
+                            -32603,
+                            format!("daemon closed connection while running `{}`", call.name),
+                        );
+                    }
+                    Err(e) => {
+                        return Response::error(
+                            id,
+                            -32603,
+                            format!("daemon read error while running `{}`: {e}", call.name),
+                        );
+                    }
+                }
+            }
+            stdin_res = stdin_lines.next_line(), if !stdin_eof => {
+                match stdin_res {
+                    Ok(Some(raw_in)) => {
+                        let t = raw_in.trim();
+                        if let Ok(in_req) = serde_json::from_str::<Request>(t) {
+                            if in_req.is_notification() && in_req.method == "notifications/cancelled" {
+                                let cancel_id = extract_cancelled_request_id(&in_req)
+                                    .unwrap_or_else(|| req_id_str.clone());
+                                send_cancel_to_daemon_async(socket_path, session_id, cancel_id);
+                                continue;
+                            }
+                        }
+                        if !t.is_empty() {
+                            pending_stdin.push_back(raw_in);
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        stdin_eof = true;
+                        send_cancel_to_daemon_async(socket_path, session_id, req_id_str.clone());
+                    }
+                }
+            }
+        }
+    };
+
+    let resp = proxy_tool_result_response(
+        id,
+        daemon_response_to_tool_result(&call.name, daemon_resp, output_schema.as_ref()),
+    );
+    mcp_wire::finish_response(era, "tools/call", resp)
 }
 
 /// Translate one `DaemonResponse` into the `CallTool.Result` the MCP client

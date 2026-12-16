@@ -688,6 +688,14 @@ fn dispatch() -> i32 {
             let sp = socket.unwrap_or_else(serve::default_socket_path);
             serve::run_revoke_cmd(&sp, session.as_deref(), all);
         }
+        cli::Command::ApproveCheckpoint {
+            checkpoint_id,
+            digest,
+            socket,
+        } => {
+            let sp = socket.unwrap_or_else(serve::default_socket_path);
+            serve::run_approve_checkpoint_cmd(&sp, &checkpoint_id, &digest);
+        }
         cli::Command::Status { socket, pid_file } => {
             let sp = socket.unwrap_or_else(serve::default_socket_path);
             serve::run_status_cmd(&sp, pid_file.as_deref());

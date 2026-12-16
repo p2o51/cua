@@ -83,6 +83,8 @@ pub mod cursor_sampler;
 pub mod cursor_shape;
 pub mod daemon;
 pub mod damage_settle;
+#[cfg(feature = "decision")]
+pub mod decision_tools;
 pub mod delivery;
 pub mod deprecation;
 pub mod desktop_capture_scale;

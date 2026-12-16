@@ -16,6 +16,7 @@ members = [
     "crates/cua-cursor-motion",
     "crates/cursor-theme-cli",
     "crates/cua-perception",
+    "crates/cua-decision",
 ]
 
 [workspace.package]

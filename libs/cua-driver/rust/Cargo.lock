@@ -1215,6 +1215,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "cua-decision"
+version = "0.76.4"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64",
+ "image",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "ureq",
+ "uuid",
+]
+
+[[package]]
 name = "cua-driver"
 version = "0.76.4"
 dependencies = [
@@ -1292,6 +1310,7 @@ dependencies = [
  "chacha20poly1305",
  "ciborium",
  "coset",
+ "cua-decision",
  "cua-driver-contract",
  "fs2",
  "futures-util",
