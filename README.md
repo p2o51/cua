@@ -1,3 +1,7 @@
+> [!TIP]
+> **Gemini Decision 2 Fast-Path Fork (`feat/gemini-decision-2`)** — Adds native Rust Gemini Decision 2 grounding (`0` output tokens, ~USD 0.01 / 64 steps), same-view parallel batching (`run_intent_plan`), Electron AX pruning, **2-stage pure-visual grid clicking** for non-AX apps/games, host safety gates, and `cua-driver decision-usage`.
+> 👉 **[Quickstart & MCP Setup Guide (中文 / 3 分钟上手)](libs/cua-driver/docs/GEMINI_DECISION_2.md)**
+
 <div align="center">
   <a href="https://cua.ai" target="_blank" rel="noopener noreferrer">
     <picture>

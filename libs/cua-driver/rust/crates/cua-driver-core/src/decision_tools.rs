@@ -26,8 +26,9 @@ use serde_json::{json, Value};
 
 use cua_decision::{
     bind_cua_action, compile_batch_decision_request, compile_post_verify_request,
-    compile_single_safety_request, compute_approval_digest, compute_plan_digest,
-    evaluate_batch_decision, extract_candidates_from_perception,
+    compile_single_safety_request, compile_visual_grid_stage1, compile_visual_grid_stage2,
+    compute_approval_digest, compute_plan_digest, evaluate_batch_decision,
+    evaluate_visual_grid_stage1, evaluate_visual_grid_stage2, extract_candidates_from_perception,
     extract_candidates_from_window_state, is_app_allowed_for_cloud_decision,
     record_decision_usage, redact_screenshot_bytes, resolve_variables, scrub_variable_literals,
     summarize_usage_log, BatchRoutingDecision, BeginRunOutcome, BoundCuaAction, CandidateTable,
@@ -35,10 +36,10 @@ use cua_decision::{
     DecisionRequest, DecisionResponse, DecisionRuntimeStore, DecisionSignals, DispatchState,
     GeminiDecisionClient, HaltReason, HandoffContext, HostSafetyFloor, InputRequest, IntentOp,
     IntentPlanRequest, IntentRunResult, IntentRunTrace, IntentStep, MediaResolution, PacingMode,
-    PrefixStopReason, ProgressEvent, ResolvedVia, RunStatus, RunTelemetry, StepLedgerEntry,
-    StepStatus, StepTimingMs, StoredCheckpoint, TargetSummary, ALLOW_SELF_APPROVE_ENV,
-    CHECKPOINT_TTL_MS, DECISION_USAGE_LOG_ENV, DEFAULT_DECISION_MODEL, DISABLE_DECISION_TOOLS_ENV,
-    MAX_CANDIDATES,
+    PrefixStopReason, ProgressEvent, ResolvedVia, RunStatus, RunTelemetry, Stage1Evaluation,
+    Stage2Evaluation, StepLedgerEntry, StepStatus, StepTimingMs, StoredCheckpoint, TargetSummary,
+    ALLOW_SELF_APPROVE_ENV, CHECKPOINT_TTL_MS, DECISION_USAGE_LOG_ENV, DEFAULT_DECISION_MODEL,
+    DISABLE_DECISION_TOOLS_ENV, MAX_CANDIDATES,
 };
 
 use crate::{
@@ -272,6 +273,7 @@ struct WindowSnapshot {
     table: CandidateTable,
     raw_tree_summary: Option<String>,
     screenshot: Option<(String, String)>,
+    capture_id: Option<String>,
     elapsed_ms: u64,
 }
 
@@ -364,6 +366,10 @@ async fn read_window_snapshot(
     let mut table =
         extract_candidates_from_window_state(&structured, fallback_text.as_deref(), MAX_CANDIDATES);
     let mut screenshot = extract_first_image(&res);
+    let mut capture_id = structured
+        .get("capture_id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
 
     if try_perception_on_degraded
         && table.degraded
@@ -393,6 +399,7 @@ async fn read_window_snapshot(
                 .and_then(|v| v.get("capture_id"))
                 .and_then(Value::as_str)
             {
+                capture_id = Some(cap_id.to_owned());
                 let mut p_args = serde_json::Map::new();
                 p_args.insert("capture_id".into(), json!(cap_id));
                 if let Some(s) = session {
@@ -428,16 +435,17 @@ async fn read_window_snapshot(
         table,
         raw_tree_summary,
         screenshot,
+        capture_id,
         elapsed_ms: started.elapsed().as_millis() as u64,
     })
 }
 
-async fn capture_window_screenshot_only(
+async fn capture_window_screenshot_with_id(
     registry: &ToolRegistry,
     pid: Option<i64>,
     window_id: Option<u64>,
     session: Option<&str>,
-) -> Option<(String, String)> {
+) -> Option<(String, String, Option<String>)> {
     let mut args = serde_json::Map::new();
     if let Some(p) = pid {
         args.insert("pid".into(), json!(p));
@@ -453,7 +461,340 @@ async fn capture_window_screenshot_only(
     let res = registry
         .invoke("get_window_state", Value::Object(args))
         .await;
-    extract_first_image(&res)
+    let (b64, mime) = extract_first_image(&res)?;
+    let cap_id = res
+        .structured_content
+        .as_ref()
+        .and_then(|v| v.get("capture_id"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    Some((b64, mime, cap_id))
+}
+
+async fn capture_window_screenshot_only(
+    registry: &ToolRegistry,
+    pid: Option<i64>,
+    window_id: Option<u64>,
+    session: Option<&str>,
+) -> Option<(String, String)> {
+    capture_window_screenshot_with_id(registry, pid, window_id, session)
+        .await
+        .map(|(b64, mime, _)| (b64, mime))
+}
+
+fn is_visual_grid_pointer_op(step: &IntentStep) -> bool {
+    matches!(
+        step.op,
+        IntentOp::Click | IntentOp::DoubleClick | IntentOp::RightClick
+    ) || (step.op == IntentOp::Auto && step.value.is_none())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_visual_grid_grounding(
+    registry: &ToolRegistry,
+    client: &Arc<dyn DecisionClient>,
+    model: &str,
+    plan: &IntentPlanRequest,
+    step: &IntentStep,
+    batch_len: usize,
+    pid: Option<i64>,
+    window_id: Option<u64>,
+    latest_table: &CandidateTable,
+    latest_screenshot: &mut Option<(String, String)>,
+    latest_capture_id: &mut Option<String>,
+    telemetry: &mut RunTelemetry,
+    decision_round_ms: &mut u64,
+    events: &mut Vec<ProgressEvent>,
+    event_seq: &mut u64,
+    run_id: &str,
+    cursor: usize,
+    run_started: Instant,
+) -> Option<BatchRoutingDecision> {
+    if !is_visual_grid_pointer_op(step) {
+        return None;
+    }
+    if telemetry.decision_calls.saturating_add(2) > plan.policy.max_decisions {
+        return None;
+    }
+
+    if latest_screenshot.is_none() {
+        if let Some((b64, mime, cap_id)) =
+            capture_window_screenshot_with_id(registry, pid, window_id, plan.session.as_deref())
+                .await
+        {
+            *latest_screenshot = Some((b64, mime));
+            if cap_id.is_some() {
+                *latest_capture_id = cap_id;
+            }
+        }
+    }
+    let (raw_b64, raw_mime) = latest_screenshot.as_ref()?.clone();
+    let (redacted_b64, _redacted_mime) =
+        match redact_screenshot_bytes(&raw_b64, &raw_mime, latest_table) {
+            Ok(pair) => pair,
+            Err(_) => return None,
+        };
+
+    push_event(
+        events,
+        event_seq,
+        "visual_grid_stage1",
+        run_id,
+        cursor,
+        &step.id,
+        step.same_view_group.clone(),
+        None,
+        None,
+        format!("Visual grid Stage 1 (8x6) for `{}`", step.id),
+        run_started.elapsed().as_millis() as u64,
+    );
+
+    let stage1 =
+        compile_visual_grid_stage1(model, &redacted_b64, step, &plan.variables).ok()?;
+    let (resp1, ms1) = match call_decision_tracked(
+        client,
+        &stage1.request,
+        "run_intent_plan:visual_grid_s1",
+        latest_table.app_name.as_deref(),
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            return Some(BatchRoutingDecision::Halt {
+                step_id: step.id.clone(),
+                reason: HaltReason::DecisionApiError,
+                message: err.to_string(),
+                confidence: None,
+                top_alternatives: Vec::new(),
+                signals: DecisionSignals {
+                    vision_used: "visual_grid_s1".into(),
+                    ..Default::default()
+                },
+            });
+        }
+    };
+    *decision_round_ms += ms1;
+    telemetry.decision_api_ms += ms1;
+    telemetry.decision_calls += 1;
+    telemetry.decision_input_tokens += resp1.usage.total_input_tokens;
+    telemetry.decision_output_tokens += resp1.usage.total_output_tokens;
+    telemetry.estimated_cost_usd += resp1.usage.estimated_cost_usd();
+
+    let (cell1, conf1, safety_ans) = match evaluate_visual_grid_stage1(&resp1, &stage1) {
+        Stage1Evaluation::Selected {
+            cell_code,
+            confidence,
+            safety_answer,
+        } => (cell_code, confidence, safety_answer),
+        Stage1Evaluation::NoMatch {
+            confidence,
+            escalate,
+            safety_answer,
+        } => {
+            return Some(BatchRoutingDecision::Halt {
+                step_id: step.id.clone(),
+                reason: if escalate {
+                    HaltReason::EscalationRequested
+                } else {
+                    HaltReason::TargetNotFound
+                },
+                message: format!(
+                    "Visual grid Stage 1 did not find `{}` on screenshot (P={confidence:.2})",
+                    step.id
+                ),
+                confidence: Some(confidence),
+                top_alternatives: Vec::new(),
+                signals: DecisionSignals {
+                    safety: safety_answer,
+                    vision_used: "visual_grid_s1".into(),
+                    ..Default::default()
+                },
+            });
+        }
+        Stage1Evaluation::InvalidResponse(msg) => {
+            return Some(BatchRoutingDecision::Halt {
+                step_id: step.id.clone(),
+                reason: HaltReason::DecisionApiError,
+                message: msg,
+                confidence: None,
+                top_alternatives: Vec::new(),
+                signals: DecisionSignals {
+                    vision_used: "visual_grid_s1".into(),
+                    ..Default::default()
+                },
+            });
+        }
+    };
+
+    push_event(
+        events,
+        event_seq,
+        "visual_grid_stage2",
+        run_id,
+        cursor,
+        &step.id,
+        step.same_view_group.clone(),
+        None,
+        None,
+        format!("Visual grid Stage 2 (6x6 zoom on {cell1}, P={conf1:.2}) for `{}`", step.id),
+        run_started.elapsed().as_millis() as u64,
+    );
+
+    let stage2 = compile_visual_grid_stage2(
+        model,
+        &redacted_b64,
+        step,
+        &plan.variables,
+        &stage1,
+        &cell1,
+        conf1,
+    )
+    .ok()?;
+    let (resp2, ms2) = match call_decision_tracked(
+        client,
+        &stage2.request,
+        "run_intent_plan:visual_grid_s2",
+        latest_table.app_name.as_deref(),
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(err) => {
+            return Some(BatchRoutingDecision::Halt {
+                step_id: step.id.clone(),
+                reason: HaltReason::DecisionApiError,
+                message: err.to_string(),
+                confidence: Some(conf1),
+                top_alternatives: Vec::new(),
+                signals: DecisionSignals {
+                    safety: safety_ans,
+                    vision_used: "visual_grid_s2".into(),
+                    ..Default::default()
+                },
+            });
+        }
+    };
+    *decision_round_ms += ms2;
+    telemetry.decision_api_ms += ms2;
+    telemetry.decision_calls += 1;
+    telemetry.decision_input_tokens += resp2.usage.total_input_tokens;
+    telemetry.decision_output_tokens += resp2.usage.total_output_tokens;
+    telemetry.estimated_cost_usd += resp2.usage.estimated_cost_usd();
+
+    let pt = match evaluate_visual_grid_stage2(&resp2, &stage2) {
+        Stage2Evaluation::Resolved(pt) => pt,
+        Stage2Evaluation::NoMatch { confidence } => {
+            return Some(BatchRoutingDecision::Halt {
+                step_id: step.id.clone(),
+                reason: HaltReason::TargetNotFound,
+                message: format!(
+                    "Visual grid Stage 2 zoom on `{cell1}` did not locate `{}` (P={confidence:.2})",
+                    step.id
+                ),
+                confidence: Some(confidence),
+                top_alternatives: Vec::new(),
+                signals: DecisionSignals {
+                    safety: safety_ans,
+                    vision_used: "visual_grid_s2".into(),
+                    ..Default::default()
+                },
+            });
+        }
+        Stage2Evaluation::InvalidResponse(msg) => {
+            return Some(BatchRoutingDecision::Halt {
+                step_id: step.id.clone(),
+                reason: HaltReason::DecisionApiError,
+                message: msg,
+                confidence: Some(conf1),
+                top_alternatives: Vec::new(),
+                signals: DecisionSignals {
+                    safety: safety_ans,
+                    vision_used: "visual_grid_s2".into(),
+                    ..Default::default()
+                },
+            });
+        }
+    };
+
+    let tool = match step.op {
+        IntentOp::DoubleClick => "double_click",
+        IntentOp::RightClick => "right_click",
+        _ => "click",
+    };
+    let mut args = serde_json::Map::new();
+    if let Some(p) = pid {
+        args.insert("pid".into(), json!(p));
+    }
+    if let Some(w) = window_id {
+        args.insert("window_id".into(), json!(w));
+    }
+    args.insert("x".into(), json!(pt.x));
+    args.insert("y".into(), json!(pt.y));
+    if let Some(cap_id) = latest_capture_id.as_deref() {
+        args.insert("capture_id".into(), json!(cap_id));
+    }
+
+    let bound = BoundCuaAction {
+        step_index_in_batch: 0,
+        step_id: step.id.clone(),
+        tool: tool.to_owned(),
+        args: Value::Object(args),
+        resolved_via: ResolvedVia::VisualGrid,
+        target: Some(TargetSummary {
+            token: latest_capture_id
+                .clone()
+                .unwrap_or_else(|| format!("vg:{}:{}", pt.stage1_cell, pt.stage2_cell)),
+            role: "VisualGrid".into(),
+            label: format!(
+                "({}, {}) [{}->{}]",
+                pt.x as i64, pt.y as i64, pt.stage1_cell, pt.stage2_cell
+            ),
+        }),
+        confidence: Some(pt.stage2_confidence),
+        top_alternatives: Vec::new(),
+    };
+
+    let signals = DecisionSignals {
+        safety: safety_ans.clone(),
+        vision_used: "visual_grid_2stage".into(),
+        ..Default::default()
+    };
+
+    // Enforce HostSafetyFloor on pure-visual clicks too (Codex P0-1/P0-2).
+    if let Some(DecisionAnswer::Score {
+        score,
+        probabilities,
+        ..
+    }) = &safety_ans
+    {
+        let crit = probabilities.get("3").copied().unwrap_or(0.0);
+        if *score >= plan.policy.safety_confirm_score || crit >= plan.policy.safety_critical_prob {
+            let proposed = json!({
+                "tool": bound.tool,
+                "target": format!("VisualGrid ({}, {}) [{}->{}]", pt.x as i64, pt.y as i64, pt.stage1_cell, pt.stage2_cell),
+                "step_id": step.id,
+            });
+            return Some(BatchRoutingDecision::PauseForConfirmation {
+                step_id: step.id.clone(),
+                safety_score: *score,
+                proposed_action: Some(proposed),
+                proposed_bound: Some(bound),
+                signals,
+            });
+        }
+    }
+
+    Some(BatchRoutingDecision::CommitPrefix {
+        consumed_steps: 1,
+        actions: vec![bound],
+        stop_reason: if batch_len > 1 {
+            PrefixStopReason::NeedsReevaluation { index: 1 }
+        } else {
+            PrefixStopReason::BatchComplete
+        },
+        signals,
+    })
 }
 
 fn snapshot_fingerprint(table: &CandidateTable) -> u64 {
@@ -892,6 +1233,7 @@ async fn execute_plan_from(
     let mut latest_table = CandidateTable::default();
     let mut latest_tree_summary: Option<String> = None;
     let mut latest_screenshot: Option<(String, String)> = None;
+    let mut latest_capture_id: Option<String> = None;
     let mut loading_waits: u32 = 0;
     let mut auto_scrolls: u32 = 0;
     let mut last_scroll_dir: Option<&'static str> = None;
@@ -1124,6 +1466,9 @@ async fn execute_plan_from(
         if snap.screenshot.is_some() {
             latest_screenshot = snap.screenshot.clone();
         }
+        if snap.capture_id.is_some() {
+            latest_capture_id = snap.capture_id.clone();
+        }
 
         // Enforce optional per-app cloud upload allowlist (`CUA_DRIVER_DECISION_ALLOW_APPS`).
         let effective_app = latest_table
@@ -1151,6 +1496,28 @@ async fn execute_plan_from(
                 timing_ms: StepTimingMs::default(),
             });
             break;
+        }
+
+        // For pure-pixel / non-AX surfaces (games, Canvas apps, remote desktops,
+        // iPhone Mirroring) or explicit `visual_grid_only`, try capturing a fresh
+        // window screenshot before declaring the observation degraded.
+        let direct_visual_grid = is_visual_grid_pointer_op(batch_steps[0])
+            && (plan.policy.visual_grid_only
+                || (plan.policy.enable_visual_grid && latest_table.candidates.is_empty()));
+        if direct_visual_grid && latest_screenshot.is_none() {
+            if let Some((b64, mime, cap_id)) = capture_window_screenshot_with_id(
+                registry,
+                pid,
+                window_id,
+                plan.session.as_deref(),
+            )
+            .await
+            {
+                latest_screenshot = Some((b64, mime));
+                if cap_id.is_some() {
+                    latest_capture_id = cap_id;
+                }
+            }
         }
 
         // Fail fast if the window observation is degraded and produced no usable
@@ -1187,132 +1554,226 @@ async fn execute_plan_from(
             break;
         }
 
-        // Decision 2 grounding (with automatic 1-shot Lazy Vision retry).
+        // Decision 2 grounding:
+        // - Path A: direct 2-stage Visual Grid (8x6 -> zoomed 6x6) when the surface
+        //   has no AX candidates or `policy.visual_grid_only = true`.
+        // - Path B: AX-tree grounding with 1-shot Lazy Vision retry, and automatic
+        //   2-stage Visual Grid fallback if AX+Vision reports `TargetNotFound` on a
+        //   clickable step (e.g. custom-drawn Canvas button inside a hybrid app).
         let mut vision_res: Option<MediaResolution> = None;
         let mut decision_round_ms: u64 = 0;
-        let routing = loop {
-            let shot_ref = match (&latest_screenshot, vision_res) {
-                (Some((b64, mime)), Some(res)) => Some((b64.as_str(), mime.as_str(), res)),
-                _ => None,
-            };
-            let compiled = compile_batch_decision_request(
-                &model,
-                &latest_table,
-                &batch_steps,
-                &plan.variables,
-                plan.policy.criteria_mode,
-                last_step_summary.as_deref(),
-                shot_ref,
-                last_step_summary.is_some(),
-            );
-            let usage_tool = if shot_ref.is_some() {
-                "run_intent_plan:vision"
-            } else {
-                "run_intent_plan"
-            };
-            let (d_resp, d_ms) = match call_decision_tracked(
+        let routing = if direct_visual_grid {
+            match try_visual_grid_grounding(
+                registry,
                 &client,
-                &compiled.request,
-                usage_tool,
-                latest_table.app_name.as_deref(),
+                &model,
+                &plan,
+                batch_steps[0],
+                batch_steps.len(),
+                pid,
+                window_id,
+                &latest_table,
+                &mut latest_screenshot,
+                &mut latest_capture_id,
+                &mut telemetry,
+                &mut decision_round_ms,
+                &mut events,
+                &mut event_seq,
+                &run_id,
+                cursor,
+                run_started,
             )
             .await
             {
-                Ok(pair) => pair,
-                Err(err) => {
-                    break BatchRoutingDecision::Halt {
-                        step_id: batch_steps[0].id.clone(),
-                        reason: HaltReason::DecisionApiError,
-                        message: err.to_string(),
-                        confidence: None,
-                        top_alternatives: Vec::new(),
-                        signals: DecisionSignals {
-                            vision_used: "none".into(),
-                            ..Default::default()
-                        },
-                    };
-                }
-            };
-            decision_round_ms += d_ms;
-            telemetry.decision_api_ms += d_ms;
-            telemetry.decision_calls += 1;
-            telemetry.decision_input_tokens += d_resp.usage.total_input_tokens;
-            telemetry.decision_output_tokens += d_resp.usage.total_output_tokens;
-            telemetry.estimated_cost_usd += d_resp.usage.estimated_cost_usd();
-
-            let routed = evaluate_batch_decision(
-                &d_resp,
-                &latest_table,
-                &batch_steps,
-                &plan.variables,
-                &plan.policy,
-                vision_res,
-                pid,
-                window_id,
-            );
-
-            match routed {
-                BatchRoutingDecision::RetryWithVision {
-                    step_id,
-                    confidence,
-                    top_alternatives,
-                    signals,
-                    fallback_reason,
-                    fallback_message,
-                } if vision_res.is_none() => {
-                    push_event(
-                        &mut events,
-                        &mut event_seq,
-                        "lazy_vision_retry",
-                        &run_id,
-                        cursor,
-                        &step_id,
-                        batch_steps[0].same_view_group.clone(),
-                        None,
-                        None,
-                        format!("Retrying step `{step_id}` with low-res screenshot"),
-                        run_started.elapsed().as_millis() as u64,
-                    );
-                    if latest_screenshot.is_none() {
-                        latest_screenshot = capture_window_screenshot_only(
-                            registry,
-                            pid,
-                            window_id,
-                            plan.session.as_deref(),
-                        )
-                        .await;
+                Some(vg_decision) => vg_decision,
+                None => BatchRoutingDecision::Halt {
+                    step_id: batch_steps[0].id.clone(),
+                    reason: HaltReason::TargetNotFound,
+                    message: format!(
+                        "Pure-visual grid grounding unavailable for `{}` (missing screenshot, redacted sensitive field, or budget exhausted)",
+                        batch_steps[0].id
+                    ),
+                    confidence: None,
+                    top_alternatives: Vec::new(),
+                    signals: DecisionSignals {
+                        vision_used: "visual_grid_unavailable".into(),
+                        ..Default::default()
+                    },
+                },
+            }
+        } else {
+            let ax_routing = loop {
+                let shot_ref = match (&latest_screenshot, vision_res) {
+                    (Some((b64, mime)), Some(res)) => Some((b64.as_str(), mime.as_str(), res)),
+                    _ => None,
+                };
+                let compiled = compile_batch_decision_request(
+                    &model,
+                    &latest_table,
+                    &batch_steps,
+                    &plan.variables,
+                    plan.policy.criteria_mode,
+                    last_step_summary.as_deref(),
+                    shot_ref,
+                    last_step_summary.is_some(),
+                );
+                let usage_tool = if shot_ref.is_some() {
+                    "run_intent_plan:vision"
+                } else {
+                    "run_intent_plan"
+                };
+                let (d_resp, d_ms) = match call_decision_tracked(
+                    &client,
+                    &compiled.request,
+                    usage_tool,
+                    latest_table.app_name.as_deref(),
+                )
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        break BatchRoutingDecision::Halt {
+                            step_id: batch_steps[0].id.clone(),
+                            reason: HaltReason::DecisionApiError,
+                            message: err.to_string(),
+                            confidence: None,
+                            top_alternatives: Vec::new(),
+                            signals: DecisionSignals {
+                                vision_used: "none".into(),
+                                ..Default::default()
+                            },
+                        };
                     }
-                    if let Some((raw_b64, raw_mime)) = latest_screenshot.take() {
-                        match redact_screenshot_bytes(&raw_b64, &raw_mime, &latest_table) {
-                            Ok((redacted_b64, redacted_mime)) => {
-                                latest_screenshot = Some((redacted_b64, redacted_mime));
-                                vision_res = Some(MediaResolution::Low);
-                                continue;
-                            }
-                            Err(redact_err) => {
-                                break BatchRoutingDecision::Halt {
-                                    step_id,
-                                    reason: fallback_reason,
-                                    message: format!(
-                                        "{fallback_message} (Lazy Vision refused: {redact_err})"
-                                    ),
-                                    confidence: Some(confidence),
-                                    top_alternatives,
-                                    signals,
-                                };
-                            }
-                        }
-                    }
-                    break BatchRoutingDecision::Halt {
+                };
+                decision_round_ms += d_ms;
+                telemetry.decision_api_ms += d_ms;
+                telemetry.decision_calls += 1;
+                telemetry.decision_input_tokens += d_resp.usage.total_input_tokens;
+                telemetry.decision_output_tokens += d_resp.usage.total_output_tokens;
+                telemetry.estimated_cost_usd += d_resp.usage.estimated_cost_usd();
+
+                let routed = evaluate_batch_decision(
+                    &d_resp,
+                    &latest_table,
+                    &batch_steps,
+                    &plan.variables,
+                    &plan.policy,
+                    vision_res,
+                    pid,
+                    window_id,
+                );
+
+                match routed {
+                    BatchRoutingDecision::RetryWithVision {
                         step_id,
-                        reason: fallback_reason,
-                        message: format!("{fallback_message} (Lazy Vision screenshot unavailable)"),
-                        confidence: Some(confidence),
+                        confidence,
                         top_alternatives,
                         signals,
-                    };
+                        fallback_reason,
+                        fallback_message,
+                    } if vision_res.is_none() => {
+                        push_event(
+                            &mut events,
+                            &mut event_seq,
+                            "lazy_vision_retry",
+                            &run_id,
+                            cursor,
+                            &step_id,
+                            batch_steps[0].same_view_group.clone(),
+                            None,
+                            None,
+                            format!("Retrying step `{step_id}` with low-res screenshot"),
+                            run_started.elapsed().as_millis() as u64,
+                        );
+                        if latest_screenshot.is_none() {
+                            if let Some((b64, mime, cap_id)) = capture_window_screenshot_with_id(
+                                registry,
+                                pid,
+                                window_id,
+                                plan.session.as_deref(),
+                            )
+                            .await
+                            {
+                                latest_screenshot = Some((b64, mime));
+                                if cap_id.is_some() {
+                                    latest_capture_id = cap_id;
+                                }
+                            }
+                        }
+                        if let Some((raw_b64, raw_mime)) = latest_screenshot.take() {
+                            match redact_screenshot_bytes(&raw_b64, &raw_mime, &latest_table) {
+                                Ok((redacted_b64, redacted_mime)) => {
+                                    latest_screenshot = Some((redacted_b64, redacted_mime));
+                                    vision_res = Some(MediaResolution::Low);
+                                    continue;
+                                }
+                                Err(redact_err) => {
+                                    break BatchRoutingDecision::Halt {
+                                        step_id,
+                                        reason: fallback_reason,
+                                        message: format!(
+                                            "{fallback_message} (Lazy Vision refused: {redact_err})"
+                                        ),
+                                        confidence: Some(confidence),
+                                        top_alternatives,
+                                        signals,
+                                    };
+                                }
+                            }
+                        }
+                        break BatchRoutingDecision::Halt {
+                            step_id,
+                            reason: fallback_reason,
+                            message: format!(
+                                "{fallback_message} (Lazy Vision screenshot unavailable)"
+                            ),
+                            confidence: Some(confidence),
+                            top_alternatives,
+                            signals,
+                        };
+                    }
+                    other => break other,
                 }
-                other => break other,
+            };
+
+            if plan.policy.enable_visual_grid
+                && is_visual_grid_pointer_op(batch_steps[0])
+                && matches!(
+                    &ax_routing,
+                    BatchRoutingDecision::Halt {
+                        reason: HaltReason::TargetNotFound,
+                        ..
+                    }
+                )
+            {
+                if let Some(vg_decision) = try_visual_grid_grounding(
+                    registry,
+                    &client,
+                    &model,
+                    &plan,
+                    batch_steps[0],
+                    batch_steps.len(),
+                    pid,
+                    window_id,
+                    &latest_table,
+                    &mut latest_screenshot,
+                    &mut latest_capture_id,
+                    &mut telemetry,
+                    &mut decision_round_ms,
+                    &mut events,
+                    &mut event_seq,
+                    &run_id,
+                    cursor,
+                    run_started,
+                )
+                .await
+                {
+                    vg_decision
+                } else {
+                    ax_routing
+                }
+            } else {
+                ax_routing
             }
         };
 
@@ -1756,6 +2217,7 @@ async fn execute_plan_from(
                 scroll_amount = 3;
                 telemetry.slow_brain_turns_saved += succeeded_count as u32;
                 latest_screenshot = None;
+                latest_capture_id = None;
                 DecisionRuntimeStore::global().record_journal_progress(
                     &session_owner,
                     plan.client_run_id.as_deref(),
@@ -1799,12 +2261,38 @@ async fn execute_plan_from(
                                 .map(|s| scrub_variable_literals(s, &plan.variables));
                             latest_table = v_snap.table.clone();
                             latest_tree_summary = v_snap.raw_tree_summary.clone();
+                            let v_shot_owned: Option<(String, String)> =
+                                if latest_table.candidates.is_empty()
+                                    || latest_table.degraded
+                                    || plan.policy.visual_grid_only
+                                {
+                                    let raw_shot = match v_snap.screenshot.take() {
+                                        Some(s) => Some(s),
+                                        None => {
+                                            capture_window_screenshot_only(
+                                                registry,
+                                                pid,
+                                                window_id,
+                                                plan.session.as_deref(),
+                                            )
+                                            .await
+                                        }
+                                    };
+                                    raw_shot.and_then(|(b64, mime)| {
+                                        redact_screenshot_bytes(&b64, &mime, &latest_table).ok()
+                                    })
+                                } else {
+                                    None
+                                };
+                            let v_shot_ref = v_shot_owned.as_ref().map(|(b64, mime)| {
+                                (b64.as_str(), mime.as_str(), MediaResolution::Low)
+                            });
                             let v_req = compile_post_verify_request(
                                 &model,
                                 &latest_table,
                                 &v_cond,
                                 &plan.variables,
-                                None,
+                                v_shot_ref,
                             );
                             match call_decision_tracked(
                                 &client,
@@ -2143,7 +2631,7 @@ impl Tool for RunIntentPlanTool {
                     },
                     "policy": {
                         "type": "object",
-                        "description": "Execution policy: {pacing?, criteria_mode?, auto_act_confidence?, lazy_vision_min_confidence?, safety_confirm_score?, allow_foreground_fallback?, max_decisions?, deadline_ms?, settle_max_ms?}."
+                        "description": "Execution policy: {pacing?, criteria_mode?, auto_act_confidence?, lazy_vision_min_confidence?, safety_confirm_score?, allow_foreground_fallback?, enable_visual_grid?, visual_grid_only?, max_decisions?, deadline_ms?, settle_max_ms?}."
                     },
                     "return_options": {
                         "type": "object",
@@ -3488,6 +3976,7 @@ mod tests {
                             "tree_format": {"type": "string"},
                             "max_elements": {"type": "integer"},
                             "since": {"type": "string"},
+                            "capture_id": {"type": "string"},
                             "x": {"type": "number"},
                             "y": {"type": "number"}
                         },
@@ -4377,5 +4866,175 @@ mod tests {
         for pair in streamed.windows(2) {
             assert!(pair[1].seq > pair[0].seq);
         }
+    }
+
+    #[tokio::test]
+    async fn visual_grid_grounds_pure_pixel_window_with_zero_ax_elements_and_enforces_safety() {
+        let pure_canvas_win = json!({
+            "pid": 42,
+            "window_id": 9,
+            "app_name": "UnityGame",
+            "window_title": "Canvas Viewport",
+            "snapshot_id": "s_canvas_1",
+            "capture_id": "cap_canvas_1",
+            "ui_tree_revision": 1,
+            "degraded": true,
+            "elements": []
+        });
+
+        // 1) Normal low-risk visual click on 0-AX window -> Stage 1 (D5) -> Stage 2 (C3) -> pixel click!
+        let stage_call = Arc::new(AtomicUsize::new(0));
+        let stage_call_cl = Arc::clone(&stage_call);
+        let (registry, calls, requests) = make_harness_seq(
+            vec![pure_canvas_win.clone()],
+            Box::new(move |req| {
+                let n = stage_call_cl.fetch_add(1, Ordering::SeqCst);
+                let mut answers = BTreeMap::new();
+                if n == 0 {
+                    assert!(req.questions.contains_key("grid_cell"));
+                    assert!(req.questions.contains_key("safety"));
+                    answers.insert(
+                        "grid_cell".into(),
+                        DecisionAnswer::Choice {
+                            choice: "D5".into(),
+                            probabilities: BTreeMap::from([("D5".into(), 0.91)]),
+                            confidence: 0.91,
+                        },
+                    );
+                    answers.insert(
+                        "safety".into(),
+                        DecisionAnswer::Score {
+                            score: 0.10,
+                            legend: BTreeMap::new(),
+                            probabilities: BTreeMap::from([("0".into(), 0.95), ("3".into(), 0.0)]),
+                            confidence: 0.95,
+                        },
+                    );
+                } else {
+                    answers.insert(
+                        "grid_cell".into(),
+                        DecisionAnswer::Choice {
+                            choice: "C3".into(),
+                            probabilities: BTreeMap::from([("C3".into(), 0.88), ("D4".into(), 0.10)]),
+                            confidence: 0.88,
+                        },
+                    );
+                }
+                Ok(DecisionResponse {
+                    answers,
+                    usage: DecisionUsage {
+                        total_input_tokens: 700,
+                        total_output_tokens: 0,
+                        total_tokens: 700,
+                        input_tokens_by_modality: Vec::new(),
+                    },
+                })
+            }),
+        );
+
+        let res = registry
+            .invoke_with_context(
+                RUN_INTENT_PLAN_TOOL,
+                json!({
+                    "session": "vg-test",
+                    "pid": 42,
+                    "window_id": 9,
+                    "steps": [
+                        {"id": "vg_s1", "intent": "Click the Start Battle icon", "op": "click"}
+                    ]
+                }),
+                auth_ctx(),
+            )
+            .await;
+
+        let sc = res.structured_content.expect("structured");
+        assert_eq!(sc["status"], "completed", "sc={sc}");
+        assert_eq!(sc["step_ledger"][0]["resolved_via"], "visual_grid");
+        assert_eq!(requests.lock().unwrap().len(), 2, "Stage 1 + Stage 2");
+        let click_calls: Vec<_> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(n, _, _)| n == "click")
+            .cloned()
+            .collect();
+        assert_eq!(click_calls.len(), 1);
+        let x = click_calls[0].1["x"].as_f64().expect("x coord");
+        let y = click_calls[0].1["y"].as_f64().expect("y coord");
+        // make_test_png_b64 is 200x140 -> D5 center is near (112, 82)
+        assert!(x > 80.0 && x < 145.0, "expected x near D5 (112), got {x}");
+        assert!(y > 55.0 && y < 110.0, "expected y near D5 (82), got {y}");
+        assert_eq!(click_calls[0].1["capture_id"], "cap_canvas_1");
+
+        // 2) High-risk visual click -> MUST pause for host safety confirmation (no bypass)!
+        let stage_call2 = Arc::new(AtomicUsize::new(0));
+        let stage_call2_cl = Arc::clone(&stage_call2);
+        let (reg2, calls2, _) = make_harness_seq(
+            vec![pure_canvas_win],
+            Box::new(move |_| {
+                let n = stage_call2_cl.fetch_add(1, Ordering::SeqCst);
+                let mut answers = BTreeMap::new();
+                if n == 0 {
+                    answers.insert(
+                        "grid_cell".into(),
+                        DecisionAnswer::Choice {
+                            choice: "D5".into(),
+                            probabilities: BTreeMap::from([("D5".into(), 0.91)]),
+                            confidence: 0.91,
+                        },
+                    );
+                    answers.insert(
+                        "safety".into(),
+                        DecisionAnswer::Score {
+                            score: 2.80,
+                            legend: BTreeMap::new(),
+                            probabilities: BTreeMap::from([("3".into(), 0.85)]),
+                            confidence: 0.85,
+                        },
+                    );
+                } else {
+                    answers.insert(
+                        "grid_cell".into(),
+                        DecisionAnswer::Choice {
+                            choice: "C3".into(),
+                            probabilities: BTreeMap::from([("C3".into(), 0.92)]),
+                            confidence: 0.92,
+                        },
+                    );
+                }
+                Ok(DecisionResponse {
+                    answers,
+                    usage: DecisionUsage::default(),
+                })
+            }),
+        );
+
+        let res2 = reg2
+            .invoke_with_context(
+                RUN_INTENT_PLAN_TOOL,
+                json!({
+                    "session": "vg-safety",
+                    "pid": 42,
+                    "window_id": 9,
+                    "steps": [
+                        {"id": "vg_pay", "intent": "Click Confirm Purchase button", "op": "click"}
+                    ]
+                }),
+                auth_ctx(),
+            )
+            .await;
+        let sc2 = res2.structured_content.expect("structured");
+        assert_eq!(sc2["status"], "input_required", "sc2={sc2}");
+        assert_eq!(sc2["halt_reason"], "safety_gate_triggered");
+        assert_eq!(
+            calls2
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(n, _, _)| n == "click")
+                .count(),
+            0,
+            "high-risk visual click must NOT execute before host approval!"
+        );
     }
 }

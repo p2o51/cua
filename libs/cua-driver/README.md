@@ -1,5 +1,9 @@
 # Cua Driver
 
+> [!TIP]
+> **Gemini Decision 2 Fast-Path (`feat/gemini-decision-2`)**: Native `run_intent_plan`, `decide_window`, Electron AX pruning, **2-stage pure-visual grid grounding** (zero external ML/OCR models for non-AX apps/games), host safety gates, and `cua-driver decision-usage`.
+> 👉 **[Full Quickstart & MCP Setup Guide](docs/GEMINI_DECISION_2.md)**
+
 Background computer-use driver for any agents. Speaks MCP over stdio; drives native macOS apps without stealing focus.
 
 See [MCP protocol and skills](docs/mcp-protocol-and-skills.md) for the modern

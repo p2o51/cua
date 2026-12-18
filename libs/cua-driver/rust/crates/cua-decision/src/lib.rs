@@ -14,6 +14,7 @@ pub mod compiler;
 pub mod router;
 pub mod store;
 pub mod types;
+pub mod visual_grid;
 
 pub use client::{DecisionClient, DecisionError, GeminiDecisionClient};
 pub use compiler::{
@@ -32,6 +33,11 @@ pub use store::{
     StoredCheckpoint, UsageLogEntry, CHECKPOINT_TTL_MS,
 };
 pub use types::*;
+pub use visual_grid::{
+    compile_visual_grid_stage1, compile_visual_grid_stage2, evaluate_visual_grid_stage1,
+    evaluate_visual_grid_stage2, CompiledVisualGridStage1, CompiledVisualGridStage2, GridCellRect,
+    Stage1Evaluation, Stage2Evaluation, VisualGridPoint,
+};
 
 /// Environment variable holding the Gemini API key.
 pub const GEMINI_API_KEY_ENV: &str = "GEMINI_API_KEY";

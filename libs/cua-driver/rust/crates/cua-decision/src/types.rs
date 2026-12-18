@@ -523,6 +523,15 @@ pub struct IntentPolicy {
     pub max_loading_waits: u32,
     #[serde(default = "default_settle_max_ms")]
     pub settle_max_ms: u64,
+    /// Automatically fall back to 2-stage coarse-to-fine visual grid grounding
+    /// (`8x6` -> `6x6` zoomed crop) on pure-pixel surfaces when no AX candidates
+    /// exist or AX grounding cannot find the target. Default `true`.
+    #[serde(default = "default_true")]
+    pub enable_visual_grid: bool,
+    /// Force pure-visual 2-stage grid grounding immediately without running an
+    /// AX-candidate decision first (ideal for games, Canvas apps, remote desktops).
+    #[serde(default)]
+    pub visual_grid_only: bool,
 }
 
 fn default_auto_act_confidence() -> f64 {
@@ -609,6 +618,8 @@ impl Default for IntentPolicy {
             max_auto_scrolls: default_max_auto_scrolls(),
             max_loading_waits: default_max_loading_waits(),
             settle_max_ms: default_settle_max_ms(),
+            enable_visual_grid: true,
+            visual_grid_only: false,
         }
     }
 }
@@ -753,6 +764,7 @@ pub enum ResolvedVia {
     LazyVision,
     BrowserCdp,
     VisualRegion,
+    VisualGrid,
     Override,
 }
 
