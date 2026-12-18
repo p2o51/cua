@@ -696,6 +696,9 @@ fn dispatch() -> i32 {
             let sp = socket.unwrap_or_else(serve::default_socket_path);
             serve::run_approve_checkpoint_cmd(&sp, &checkpoint_id, &digest);
         }
+        cli::Command::DecisionUsage { days, json } => {
+            run_decision_usage_cmd(days, json);
+        }
         cli::Command::Status { socket, pid_file } => {
             let sp = socket.unwrap_or_else(serve::default_socket_path);
             serve::run_status_cmd(&sp, pid_file.as_deref());
@@ -860,5 +863,77 @@ fn run_mcp(
                 startup_started.elapsed(),
             )
         })
+    }
+}
+
+fn run_decision_usage_cmd(days: Option<u64>, json_out: bool) {
+    let summary = cua_driver_core::decision_tools::summarize_decision_usage(days);
+    if json_out {
+        match serde_json::to_string_pretty(&summary) {
+            Ok(text) => println!("{text}"),
+            Err(err) => {
+                eprintln!("Failed to serialize usage summary: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    let path = summary["log_path"].as_str().unwrap_or("(disabled)");
+    let calls = summary["calls"].as_u64().unwrap_or(0);
+    let input_tokens = summary["input_tokens"].as_u64().unwrap_or(0);
+    let output_tokens = summary["output_tokens"].as_u64().unwrap_or(0);
+    let cost_usd = summary["cost_usd"].as_f64().unwrap_or(0.0);
+    let cost_cny = summary["estimated_cost_cny"].as_f64().unwrap_or(0.0);
+    let avg_latency = summary["avg_latency_ms"].as_u64().unwrap_or(0);
+    let scope = match days {
+        Some(d) => format!("last {d} day(s)"),
+        None => "all time".to_owned(),
+    };
+
+    println!("Gemini Decision 2 Usage ({scope})");
+    println!("  Ledger:        {path}");
+    println!("  API calls:     {calls}");
+    println!("  Input tokens:  {input_tokens}");
+    println!("  Output tokens: {output_tokens}");
+    println!("  Est. cost:     USD {cost_usd:.6} (~CNY {cost_cny:.4})");
+    if calls > 0 {
+        println!("  Avg latency:   {avg_latency} ms");
+    }
+
+    if let Some(by_day) = summary["by_day"].as_object().filter(|m| !m.is_empty()) {
+        println!("\nBy Day (UTC):");
+        for (day, bucket) in by_day {
+            println!(
+                "  {day}  {:>4} calls  {:>9} input tokens  USD {:.6}",
+                bucket["calls"].as_u64().unwrap_or(0),
+                bucket["input_tokens"].as_u64().unwrap_or(0),
+                bucket["cost_usd"].as_f64().unwrap_or(0.0),
+            );
+        }
+    }
+
+    if let Some(by_app) = summary["by_app"].as_object().filter(|m| !m.is_empty()) {
+        println!("\nBy App:");
+        for (app, bucket) in by_app {
+            println!(
+                "  {app:<20} {:>4} calls  {:>9} input tokens  USD {:.6}",
+                bucket["calls"].as_u64().unwrap_or(0),
+                bucket["input_tokens"].as_u64().unwrap_or(0),
+                bucket["cost_usd"].as_f64().unwrap_or(0.0),
+            );
+        }
+    }
+
+    if let Some(by_tool) = summary["by_tool"].as_object().filter(|m| !m.is_empty()) {
+        println!("\nBy Tool:");
+        for (tool, bucket) in by_tool {
+            println!(
+                "  {tool:<26} {:>4} calls  {:>9} input tokens  USD {:.6}",
+                bucket["calls"].as_u64().unwrap_or(0),
+                bucket["input_tokens"].as_u64().unwrap_or(0),
+                bucket["cost_usd"].as_f64().unwrap_or(0.0),
+            );
+        }
     }
 }

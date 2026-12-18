@@ -29,14 +29,15 @@ use cua_decision::{
     compile_single_safety_request, compute_approval_digest, compute_plan_digest,
     evaluate_batch_decision, extract_candidates_from_perception,
     extract_candidates_from_window_state, is_app_allowed_for_cloud_decision,
-    redact_screenshot_bytes, resolve_variables, scrub_variable_literals, BatchRoutingDecision,
-    BeginRunOutcome, BoundCuaAction, CandidateTable, DecisionAnswer, DecisionClient,
-    DecisionInputBlock, DecisionQuestion, DecisionRequest, DecisionRuntimeStore, DecisionSignals,
-    DispatchState, GeminiDecisionClient, HaltReason, HandoffContext, HostSafetyFloor, InputRequest,
-    IntentOp, IntentPlanRequest, IntentRunResult, IntentRunTrace, IntentStep, MediaResolution,
-    PacingMode, PrefixStopReason, ProgressEvent, ResolvedVia, RunStatus, RunTelemetry,
-    StepLedgerEntry, StepStatus, StepTimingMs, StoredCheckpoint, TargetSummary,
-    ALLOW_SELF_APPROVE_ENV, CHECKPOINT_TTL_MS, DEFAULT_DECISION_MODEL, DISABLE_DECISION_TOOLS_ENV,
+    record_decision_usage, redact_screenshot_bytes, resolve_variables, scrub_variable_literals,
+    summarize_usage_log, BatchRoutingDecision, BeginRunOutcome, BoundCuaAction, CandidateTable,
+    DecisionAnswer, DecisionClient, DecisionError, DecisionInputBlock, DecisionQuestion,
+    DecisionRequest, DecisionResponse, DecisionRuntimeStore, DecisionSignals, DispatchState,
+    GeminiDecisionClient, HaltReason, HandoffContext, HostSafetyFloor, InputRequest, IntentOp,
+    IntentPlanRequest, IntentRunResult, IntentRunTrace, IntentStep, MediaResolution, PacingMode,
+    PrefixStopReason, ProgressEvent, ResolvedVia, RunStatus, RunTelemetry, StepLedgerEntry,
+    StepStatus, StepTimingMs, StoredCheckpoint, TargetSummary, ALLOW_SELF_APPROVE_ENV,
+    CHECKPOINT_TTL_MS, DECISION_USAGE_LOG_ENV, DEFAULT_DECISION_MODEL, DISABLE_DECISION_TOOLS_ENV,
     MAX_CANDIDATES,
 };
 
@@ -53,6 +54,26 @@ pub const RUN_INTENT_PLAN_TOOL: &str = "run_intent_plan";
 pub const RESUME_INTENT_PLAN_TOOL: &str = "resume_intent_plan";
 pub const DECIDE_WINDOW_TOOL: &str = "decide_window";
 pub const GET_INTENT_TRACE_TOOL: &str = "get_intent_trace";
+
+/// Summarize the local persistent Decision 2 usage ledger (`~/.cua-driver/decision_usage.jsonl`).
+pub fn summarize_decision_usage(days: Option<u64>) -> Value {
+    summarize_usage_log(days)
+}
+
+async fn call_decision_tracked(
+    client: &Arc<dyn DecisionClient>,
+    req: &DecisionRequest,
+    tool: &str,
+    app: Option<&str>,
+) -> Result<(DecisionResponse, u64), DecisionError> {
+    let started = Instant::now();
+    let resp = client.decide(req).await?;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if !cfg!(test) || std::env::var_os(DECISION_USAGE_LOG_ENV).is_some() {
+        record_decision_usage(tool, &req.model, app, &resp.usage, elapsed_ms);
+    }
+    Ok((resp, elapsed_ms))
+}
 
 const MAX_INTENT_STEPS: usize = 64;
 const SETTLE_POLL_MS: u64 = 40;
@@ -326,7 +347,11 @@ async fn read_window_snapshot(
     }
     args.insert("include_screenshot".into(), json!(include_screenshot));
     args.insert("tree_format".into(), json!("elements"));
-    args.insert("max_elements".into(), json!(MAX_CANDIDATES));
+    // Fetch a wider raw AX slice (up to 1,200 nodes) so large Electron apps
+    // (Spotify, Slack, Notion, Feishu) don't truncate main content panes behind
+    // large sidebars; `extract_candidates_from_window_state` then prunes
+    // non-interactive noise and deduplicates wrappers down to `<= MAX_CANDIDATES`.
+    args.insert("max_elements".into(), json!(1200));
 
     let res = registry
         .invoke("get_window_state", Value::Object(args))
@@ -1180,9 +1205,20 @@ async fn execute_plan_from(
                 shot_ref,
                 last_step_summary.is_some(),
             );
-            let d_start = Instant::now();
-            let d_resp = match client.decide(&compiled.request).await {
-                Ok(r) => r,
+            let usage_tool = if shot_ref.is_some() {
+                "run_intent_plan:vision"
+            } else {
+                "run_intent_plan"
+            };
+            let (d_resp, d_ms) = match call_decision_tracked(
+                &client,
+                &compiled.request,
+                usage_tool,
+                latest_table.app_name.as_deref(),
+            )
+            .await
+            {
+                Ok(pair) => pair,
                 Err(err) => {
                     break BatchRoutingDecision::Halt {
                         step_id: batch_steps[0].id.clone(),
@@ -1197,7 +1233,6 @@ async fn execute_plan_from(
                     };
                 }
             };
-            let d_ms = d_start.elapsed().as_millis() as u64;
             decision_round_ms += d_ms;
             telemetry.decision_api_ms += d_ms;
             telemetry.decision_calls += 1;
@@ -1771,8 +1806,15 @@ async fn execute_plan_from(
                                 &plan.variables,
                                 None,
                             );
-                            match client.decide(&v_req).await {
-                                Ok(v_resp) => {
+                            match call_decision_tracked(
+                                &client,
+                                &v_req,
+                                "run_intent_plan:verify",
+                                latest_table.app_name.as_deref(),
+                            )
+                            .await
+                            {
+                                Ok((v_resp, _)) => {
                                     let v_ms = v_start.elapsed().as_millis() as u64;
                                     telemetry.verify_ms += v_ms;
                                     telemetry.decision_api_ms += v_ms;
@@ -2590,7 +2632,14 @@ impl Tool for ResumeIntentPlanTool {
                         &cp.plan.variables,
                         None,
                     );
-                    if let Ok(v_resp) = client.decide(&v_req).await {
+                    if let Ok((v_resp, _)) = call_decision_tracked(
+                        &client,
+                        &v_req,
+                        "resume_intent_plan:verify",
+                        v_snap.table.app_name.as_deref(),
+                    )
+                    .await
+                    {
                         let v_ms = v_start.elapsed().as_millis() as u64;
                         telemetry.verify_ms += v_ms;
                         telemetry.decision_api_ms += v_ms;
@@ -2765,7 +2814,14 @@ impl Tool for ResumeIntentPlanTool {
                             &action_desc,
                             &cp.plan.variables,
                         );
-                        if let Ok(s_resp) = client.decide(&s_req).await {
+                        if let Ok((s_resp, _)) = call_decision_tracked(
+                            &client,
+                            &s_req,
+                            "resume_intent_plan:safety",
+                            ov_snap.table.app_name.as_deref(),
+                        )
+                        .await
+                        {
                             telemetry.decision_calls += 1;
                             telemetry.decision_input_tokens += s_resp.usage.total_input_tokens;
                             telemetry.estimated_cost_usd += s_resp.usage.estimated_cost_usd();
@@ -3146,10 +3202,14 @@ impl Tool for DecideWindowTool {
             input,
             questions,
         };
-        let started = Instant::now();
-        match client.decide(&req).await {
-            Ok(resp) => {
-                let latency_ms = started.elapsed().as_millis() as u64;
+        let usage_tool = if shot_res.is_some() {
+            "decide_window:vision"
+        } else {
+            "decide_window"
+        };
+        match call_decision_tracked(&client, &req, usage_tool, snap.table.app_name.as_deref()).await
+        {
+            Ok((resp, latency_ms)) => {
                 let structured = json!({
                     "answers": resp.answers,
                     "usage": resp.usage,

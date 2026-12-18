@@ -6,9 +6,10 @@
 //! persistent per-action WAL journals, active cancellation flags, and paginated
 //! run traces.
 
-use std::collections::{HashMap, VecDeque};
-use std::fs;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -18,10 +19,10 @@ use sha2::{Digest, Sha256};
 
 use crate::router::BoundCuaAction;
 use crate::types::{
-    CheckpointSummary, DispatchState, HaltReason, HandoffContext, IntentPlanRequest,
+    CheckpointSummary, DecisionUsage, DispatchState, HaltReason, HandoffContext, IntentPlanRequest,
     IntentRunResult, ProgressEvent, RunStatus, RunTelemetry, StepLedgerEntry, StepStatus,
 };
-use crate::DECISION_JOURNAL_DIR_ENV;
+use crate::{DECISION_JOURNAL_DIR_ENV, DECISION_USAGE_LOG_ENV};
 
 const MAX_CHECKPOINTS: usize = 32;
 const MAX_TRACES: usize = 64;
@@ -798,5 +799,285 @@ impl DecisionRuntimeStore {
         guard
             .cancellations
             .remove(&(session_owner.to_owned(), request_id.to_owned()));
+    }
+}
+
+// ── Persistent Local Decision 2 Usage Ledger ─────────────────────────────────
+
+/// Metadata-only usage record appended to `~/.cua-driver/decision_usage.jsonl`
+/// after every successful Gemini Decisions API call. NEVER stores prompts,
+/// element labels, variable values, or screenshots.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageLogEntry {
+    pub ts: u64,
+    pub tool: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+    pub latency_ms: u64,
+}
+
+/// Resolve the path of the local append-only Decision 2 usage ledger.
+///
+/// Honors `CUA_DRIVER_DECISION_USAGE_LOG` (`none` or `0` disables logging).
+/// Defaults to `~/.cua-driver/decision_usage.jsonl` in production; returns
+/// `None` under `#[cfg(test)]` unless explicitly overridden so unit tests never
+/// pollute the operator's real ledger.
+pub fn usage_log_path() -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var(DECISION_USAGE_LOG_ENV) {
+        let trimmed = custom.trim();
+        if trimmed.eq_ignore_ascii_case("none") || trimmed == "0" {
+            return None;
+        }
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if cfg!(test) {
+        return None;
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
+    Some(home.join(".cua-driver").join("decision_usage.jsonl"))
+}
+
+fn append_usage_log_to(path: &Path, entry: &UsageLogEntry) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let Ok(line) = serde_json::to_string(entry) else {
+        return;
+    };
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// Best-effort append of a single metadata-only Decision 2 usage record.
+pub fn append_usage_log(entry: &UsageLogEntry) {
+    let Some(path) = usage_log_path() else {
+        return;
+    };
+    append_usage_log_to(&path, entry);
+}
+
+/// Convenience helper to record usage directly from a `DecisionUsage` payload.
+pub fn record_decision_usage(
+    tool: &str,
+    model: &str,
+    app: Option<&str>,
+    usage: &DecisionUsage,
+    latency_ms: u64,
+) {
+    let app_clean = app
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let entry = UsageLogEntry {
+        ts: unix_now_secs(),
+        tool: tool.to_owned(),
+        model: model.to_owned(),
+        app: app_clean,
+        input_tokens: usage.total_input_tokens,
+        output_tokens: usage.total_output_tokens,
+        cost_usd: usage.estimated_cost_usd(),
+        latency_ms,
+    };
+    append_usage_log(&entry);
+}
+
+fn utc_date_from_unix_secs(ts: u64) -> String {
+    let z = (ts / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+#[derive(Debug, Default, Serialize)]
+struct UsageBucket {
+    calls: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cost_usd: f64,
+}
+
+impl UsageBucket {
+    fn add(&mut self, entry: &UsageLogEntry) {
+        self.calls += 1;
+        self.input_tokens += entry.input_tokens;
+        self.output_tokens += entry.output_tokens;
+        self.cost_usd += entry.cost_usd;
+    }
+}
+
+fn summarize_usage_log_at(path: Option<&Path>, days: Option<u64>, now_secs: u64) -> serde_json::Value {
+    let exists = path.is_some_and(|p| p.exists());
+    let cutoff = days
+        .filter(|&d| d > 0)
+        .map(|d| now_secs.saturating_sub(d.saturating_mul(86_400)));
+
+    let mut calls: u64 = 0;
+    let mut input_tokens: u64 = 0;
+    let mut output_tokens: u64 = 0;
+    let mut cost_usd: f64 = 0.0;
+    let mut total_latency_ms: u64 = 0;
+    let mut by_day: BTreeMap<String, UsageBucket> = BTreeMap::new();
+    let mut by_app: BTreeMap<String, UsageBucket> = BTreeMap::new();
+    let mut by_tool: BTreeMap<String, UsageBucket> = BTreeMap::new();
+
+    if let Some(p) = path {
+        if let Ok(content) = fs::read_to_string(p) {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(entry) = serde_json::from_str::<UsageLogEntry>(trimmed) else {
+                    continue;
+                };
+                if let Some(min_ts) = cutoff {
+                    if entry.ts < min_ts {
+                        continue;
+                    }
+                }
+                calls += 1;
+                input_tokens += entry.input_tokens;
+                output_tokens += entry.output_tokens;
+                cost_usd += entry.cost_usd;
+                total_latency_ms += entry.latency_ms;
+
+                by_day
+                    .entry(utc_date_from_unix_secs(entry.ts))
+                    .or_default()
+                    .add(&entry);
+                let app_key = entry
+                    .app
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("(unknown)")
+                    .to_owned();
+                by_app.entry(app_key).or_default().add(&entry);
+                by_tool.entry(entry.tool.clone()).or_default().add(&entry);
+            }
+        }
+    }
+
+    let avg_latency_ms = if calls > 0 {
+        total_latency_ms / calls
+    } else {
+        0
+    };
+    const USD_TO_CNY_ESTIMATE: f64 = 7.25;
+
+    serde_json::json!({
+        "log_path": path.map(|p| p.display().to_string()),
+        "exists": exists,
+        "days_filter": days,
+        "calls": calls,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cost_usd": (cost_usd * 1_000_000.0).round() / 1_000_000.0,
+        "estimated_cost_cny": ((cost_usd * USD_TO_CNY_ESTIMATE) * 10_000.0).round() / 10_000.0,
+        "avg_latency_ms": avg_latency_ms,
+        "by_day": by_day,
+        "by_app": by_app,
+        "by_tool": by_tool,
+    })
+}
+
+/// Summarize the operator's local Decision 2 usage ledger (`~/.cua-driver/decision_usage.jsonl`).
+/// Pass `days = Some(N)` to include only the last `N` days (`None` = all-time).
+pub fn summarize_usage_log(days: Option<u64>) -> serde_json::Value {
+    let path = usage_log_path();
+    summarize_usage_log_at(path.as_deref(), days, unix_now_secs())
+}
+
+#[cfg(test)]
+mod usage_log_tests {
+    use super::*;
+
+    #[test]
+    fn utc_date_conversion_matches_known_epochs() {
+        assert_eq!(utc_date_from_unix_secs(0), "1970-01-01");
+        // 2026-12-18 00:00:00 UTC = 1797552000
+        assert_eq!(utc_date_from_unix_secs(1_797_552_000), "2026-12-18");
+    }
+
+    #[test]
+    fn usage_ledger_appends_aggregates_and_filters_by_days() {
+        let dir = std::env::temp_dir().join(format!(
+            "cua_decision_usage_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = dir.join("decision_usage.jsonl");
+        let now = 1_797_552_000u64; // 2026-12-18 00:00:00 UTC
+
+        // Entry from 10 days ago (should be excluded by --days 7)
+        append_usage_log_to(
+            &path,
+            &UsageLogEntry {
+                ts: now - 10 * 86_400,
+                tool: "decide_window".into(),
+                model: "gemini-decision-2".into(),
+                app: Some("Safari".into()),
+                input_tokens: 1_000,
+                output_tokens: 0,
+                cost_usd: 0.0001,
+                latency_ms: 210,
+            },
+        );
+        // Two recent entries
+        append_usage_log_to(
+            &path,
+            &UsageLogEntry {
+                ts: now - 3_600,
+                tool: "run_intent_plan".into(),
+                model: "gemini-decision-2".into(),
+                app: Some("Spotify".into()),
+                input_tokens: 4_000,
+                output_tokens: 0,
+                cost_usd: 0.0004,
+                latency_ms: 420,
+            },
+        );
+        append_usage_log_to(
+            &path,
+            &UsageLogEntry {
+                ts: now - 60,
+                tool: "run_intent_plan:verify".into(),
+                model: "gemini-decision-2".into(),
+                app: Some("Spotify".into()),
+                input_tokens: 2_000,
+                output_tokens: 0,
+                cost_usd: 0.0002,
+                latency_ms: 300,
+            },
+        );
+
+        let all = summarize_usage_log_at(Some(&path), None, now);
+        assert_eq!(all["calls"], 3);
+        assert_eq!(all["input_tokens"], 7_000);
+        assert_eq!(all["by_app"]["Spotify"]["calls"], 2);
+        assert_eq!(all["by_app"]["Safari"]["calls"], 1);
+        assert_eq!(all["avg_latency_ms"], 310);
+
+        let last7 = summarize_usage_log_at(Some(&path), Some(7), now);
+        assert_eq!(last7["calls"], 2);
+        assert_eq!(last7["input_tokens"], 6_000);
+        assert!(last7["by_app"].get("Safari").is_none());
+        assert_eq!(last7["by_app"]["Spotify"]["input_tokens"], 6_000);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

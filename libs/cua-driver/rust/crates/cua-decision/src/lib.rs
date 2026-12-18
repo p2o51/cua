@@ -27,8 +27,9 @@ pub use router::{
     PrefixStopReason,
 };
 pub use store::{
-    compute_approval_digest, compute_plan_digest, BeginRunOutcome, DecisionRuntimeStore,
-    IntentRunTrace, StoredCheckpoint, CHECKPOINT_TTL_MS,
+    append_usage_log, compute_approval_digest, compute_plan_digest, record_decision_usage,
+    summarize_usage_log, usage_log_path, BeginRunOutcome, DecisionRuntimeStore, IntentRunTrace,
+    StoredCheckpoint, UsageLogEntry, CHECKPOINT_TTL_MS,
 };
 pub use types::*;
 
@@ -51,6 +52,9 @@ pub const ALLOW_SELF_APPROVE_ENV: &str = "CUA_DRIVER_DECISION_ALLOW_SELF_APPROVE
 /// Directory where persistent per-action run journals are stored for crash
 /// recovery across daemon restarts. Defaults to `~/.cua-driver/decision-runs`.
 pub const DECISION_JOURNAL_DIR_ENV: &str = "CUA_DRIVER_DECISION_JOURNAL_DIR";
+/// Optional override path for the append-only Decision 2 usage ledger JSONL
+/// (`~/.cua-driver/decision_usage.jsonl` by default; set to `none` or `0` to disable).
+pub const DECISION_USAGE_LOG_ENV: &str = "CUA_DRIVER_DECISION_USAGE_LOG";
 /// Immutable host-controlled upper bound for `policy.safety_confirm_score`.
 /// Callers can request a *stricter* (lower) threshold, never a weaker one.
 pub const HOST_MAX_SAFETY_SCORE_ENV: &str = "CUA_DRIVER_DECISION_MAX_SAFETY_SCORE";

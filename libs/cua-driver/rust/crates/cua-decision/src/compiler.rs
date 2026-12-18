@@ -192,7 +192,55 @@ fn is_noise_container_role(role: &str) -> bool {
             | "window"
             | "axapplication"
             | "application"
+            | "axwebarea"
+            | "webarea"
+            | "axtable"
+            | "table"
+            | "axcolumn"
+            | "column"
+            | "axmenubar"
+            | "menubar"
+            | "axtoolbar"
+            | "toolbar"
     )
+}
+
+fn is_display_only_role(role: &str) -> bool {
+    let r = role.to_ascii_lowercase();
+    matches!(
+        r.as_str(),
+        "axstatictext" | "statictext" | "aximage" | "image" | "axheading" | "heading"
+    )
+}
+
+fn is_wrapper_row_role(role: &str) -> bool {
+    let r = role.to_ascii_lowercase();
+    matches!(r.as_str(), "axrow" | "row" | "axcell" | "cell")
+}
+
+fn is_leaf_interactive_role(role: &str) -> bool {
+    let r = role.to_ascii_lowercase();
+    is_editable_role(&r)
+        || r.contains("button")
+        || r.contains("link")
+        || r.contains("checkbox")
+        || r.contains("radio")
+        || r.contains("switch")
+        || r.contains("toggle")
+        || r.contains("slider")
+        || r.contains("tab")
+        || r.contains("popup")
+        || (r.contains("menuitem") && !r.contains("menubar"))
+}
+
+fn has_interactive_action(actions: &[String]) -> bool {
+    actions.iter().any(|a| {
+        let lower = a.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "press" | "axpress" | "confirm" | "increment" | "decrement" | "pick" | "showmenu"
+        )
+    })
 }
 
 pub fn is_editable_role(role: &str) -> bool {
@@ -260,10 +308,11 @@ pub fn extract_candidates_from_window_state(
     };
 
     if let Some(elements) = structured.get("elements").and_then(Value::as_array) {
-        for el in elements {
-            if table.candidates.len() >= limit {
-                break;
-            }
+        let mut raw_candidates: Vec<(usize, Candidate)> = Vec::new();
+        let mut extra_observations: Vec<String> = Vec::new();
+        let mut seen_obs: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for (orig_idx, el) in elements.iter().enumerate() {
             let Some(token) = el.get("element_token").and_then(Value::as_str) else {
                 continue;
             };
@@ -334,25 +383,214 @@ pub fn extract_candidates_from_window_state(
                 .unwrap_or_default();
             let enabled = el.get("enabled").and_then(Value::as_bool).unwrap_or(true);
 
-            if is_noise_container_role(&role) && label.is_empty() && actions.is_empty() {
+            // In Electron/WebView apps (Spotify, Slack, Notion, VS Code), the outer
+            // AXWindow title stays static while the live SPA page title lives on
+            // `AXWebArea`. Preserve that page title in `window_title` and
+            // `observations[0]` before dropping `AXWebArea` as a non-clickable container.
+            if role.eq_ignore_ascii_case("AXWebArea") || role.eq_ignore_ascii_case("webarea") {
+                if !label.is_empty() {
+                    let page_obs = format!("page_title: {label}");
+                    if seen_obs.insert(page_obs.clone()) {
+                        extra_observations.insert(0, page_obs);
+                    }
+                    if table
+                        .window_title
+                        .as_deref()
+                        .is_none_or(|t| !t.contains(label.as_str()))
+                    {
+                        table.window_title = Some(match &table.window_title {
+                            Some(existing) if !existing.trim().is_empty() => {
+                                format!("{existing} — {label}")
+                            }
+                            _ => label.clone(),
+                        });
+                    }
+                }
+                continue;
+            }
+            // Drop structural containers (AXWindow, AXTable, AXGroup, AXMenuBar, etc.)
+            // and display-only leaf text/images (routing readable text to `observations`).
+            if is_noise_container_role(&role) {
+                continue;
+            }
+            if is_display_only_role(&role) && !has_interactive_action(&actions) {
+                if !sensitive {
+                    let obs_text = value.as_deref().unwrap_or(label.as_str()).trim();
+                    if obs_text.chars().count() >= 2
+                        && extra_observations.len() < 32
+                        && seen_obs.insert(obs_text.to_owned())
+                    {
+                        extra_observations.push(truncate_str(obs_text, 100));
+                    }
+                }
+                continue;
+            }
+            // Drop empty unlabeled AXRow/AXCell wrappers that carry no text or value.
+            if is_wrapper_row_role(&role) && label.is_empty() && value.is_none() {
                 continue;
             }
 
-            let idx = table.candidates.len();
-            table.candidates.push(Candidate {
-                short_key: format!("e{idx:03}"),
-                source: CandidateSource::Ax,
-                native_ref: token.to_owned(),
-                role,
-                label,
-                value,
-                automation_id,
-                help,
-                enabled,
-                actions,
-                frame,
-                capture_id: None,
-            });
+            raw_candidates.push((
+                orig_idx,
+                Candidate {
+                    short_key: String::new(),
+                    source: CandidateSource::Ax,
+                    native_ref: token.to_owned(),
+                    role,
+                    label,
+                    value,
+                    automation_id,
+                    help,
+                    enabled,
+                    actions,
+                    frame,
+                    capture_id: None,
+                },
+            ));
+        }
+
+        // Deduplicate Electron/Chromium wrapper noise:
+        // 1. Drop `AXRow`/`AXCell` wrappers whose label duplicates a leaf interactive control
+        //    (e.g. Spotify wraps every `AXButton "Playlist"` inside an identical `AXRow`).
+        // 2. Drop identical-frame AX mirror duplicates (e.g. Electron AXTable + AXColumn mirrors
+        //    pointing at the exact same button coordinates), while preserving distinct controls
+        //    at different coordinates (such as two "Save" buttons or unlabeled icon buttons).
+        let leaf_labels: std::collections::HashSet<String> = raw_candidates
+            .iter()
+            .filter(|(_, c)| is_leaf_interactive_role(&c.role) && !c.label.is_empty())
+            .map(|(_, c)| c.label.to_ascii_lowercase())
+            .collect();
+        let mut seen_mirrors: std::collections::HashSet<(String, String, i64, i64)> =
+            std::collections::HashSet::new();
+        let mut deduped: Vec<(usize, Candidate)> = Vec::with_capacity(raw_candidates.len());
+        for (orig_idx, c) in raw_candidates {
+            if is_wrapper_row_role(&c.role)
+                && !c.label.is_empty()
+                && leaf_labels.contains(&c.label.to_ascii_lowercase())
+            {
+                continue;
+            }
+            if !c.label.is_empty() {
+                if let Some(f) = &c.frame {
+                    let mirror_key = (
+                        c.role.to_ascii_lowercase(),
+                        c.label.to_ascii_lowercase(),
+                        (f.x / 4.0).round() as i64,
+                        (f.y / 4.0).round() as i64,
+                    );
+                    if !seen_mirrors.insert(mirror_key) {
+                        continue;
+                    }
+                }
+            }
+            deduped.push((orig_idx, c));
+        }
+
+        // Priority-aware cap when a huge window still exceeds `limit` (245):
+        // Keep primary in-window controls (Tier 0) first, then unique rows (Tier 1),
+        // then top-level macOS menu bar items (Tier 2). Within Tier 0 if still over
+        // limit, preserve head + middle + tail so top bar, main content, and footer
+        // playback/action bars all survive.
+        let selected: Vec<(usize, Candidate)> = if deduped.len() <= limit {
+            deduped
+        } else {
+            let is_in_viewport = |c: &Candidate| -> bool {
+                let Some(f) = &c.frame else {
+                    return false;
+                };
+                if f.width <= 0.0 || f.height <= 0.0 {
+                    return false;
+                }
+                match &table.window_frame {
+                    Some(wf) if wf.width > 0.0 && wf.height > 0.0 => {
+                        f.x < wf.x + wf.width + 8.0
+                            && f.x + f.width > wf.x - 8.0
+                            && f.y < wf.y + wf.height + 8.0
+                            && f.y + f.height > wf.y - 8.0
+                    }
+                    _ => true,
+                }
+            };
+            let mut tier0_vis = Vec::new();
+            let mut tier0_off = Vec::new();
+            let mut tier1 = Vec::new();
+            let mut tier2 = Vec::new();
+            for item in deduped {
+                let r = item.1.role.to_ascii_lowercase();
+                if r.contains("menubar") {
+                    tier2.push(item);
+                } else if is_leaf_interactive_role(&item.1.role) {
+                    if is_in_viewport(&item.1) {
+                        tier0_vis.push(item);
+                    } else {
+                        tier0_off.push(item);
+                    }
+                } else {
+                    tier1.push(item);
+                }
+            }
+            let mut chosen: Vec<(usize, Candidate)> = Vec::with_capacity(limit);
+            if tier0_vis.len() <= limit {
+                chosen.extend(tier0_vis);
+                for item in tier0_off {
+                    if chosen.len() >= limit {
+                        break;
+                    }
+                    chosen.push(item);
+                }
+                for item in tier1 {
+                    if chosen.len() >= limit {
+                        break;
+                    }
+                    chosen.push(item);
+                }
+                for item in tier2 {
+                    if chosen.len() >= limit {
+                        break;
+                    }
+                    chosen.push(item);
+                }
+            } else {
+                // Keep first ~40%, strided middle ~40%, and final ~20% (bottom bars/controls).
+                let tier0 = tier0_vis;
+                let head_n = (limit * 2) / 5;
+                let tail_n = limit / 5;
+                let mid_n = limit.saturating_sub(head_n + tail_n);
+                let total = tier0.len();
+                let mid_start = head_n;
+                let mid_end = total.saturating_sub(tail_n);
+                let mut picked_indices = std::collections::BTreeSet::new();
+                for i in 0..head_n.min(total) {
+                    picked_indices.insert(i);
+                }
+                if mid_n > 0 && mid_end > mid_start {
+                    let span = mid_end - mid_start;
+                    for k in 0..mid_n {
+                        let idx = mid_start + (k * span) / mid_n;
+                        picked_indices.insert(idx);
+                    }
+                }
+                for i in mid_end..total {
+                    picked_indices.insert(i);
+                }
+                for (i, item) in tier0.into_iter().enumerate() {
+                    if picked_indices.contains(&i) && chosen.len() < limit {
+                        chosen.push(item);
+                    }
+                }
+            }
+            chosen.sort_by_key(|(orig_idx, _)| *orig_idx);
+            chosen
+        };
+
+        for (idx, (_, mut c)) in selected.into_iter().enumerate() {
+            c.short_key = format!("e{idx:03}");
+            table.candidates.push(c);
+        }
+        for obs in extra_observations {
+            if table.observations.len() < 32 && !table.observations.contains(&obs) {
+                table.observations.push(obs);
+            }
         }
     } else if let Some(md) = structured
         .get("tree_markdown")
@@ -1025,5 +1263,68 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn prunes_electron_sidebar_noise_and_preserves_deep_playlist_tracks() {
+        let mut elements = Vec::new();
+        elements.push(json!({
+            "element_token": "s1:0",
+            "role": "AXWindow",
+            "label": "Spotify",
+            "frame": {"x": 0, "y": 0, "w": 1060, "h": 740}
+        }));
+        // Simulate 45 sidebar playlists, each emitting 6 Electron nodes (AXRow + empty AXCell +
+        // AXButton + AXImage + 2x AXStaticText) = 270 raw nodes BEFORE main playlist content!
+        let mut idx = 1usize;
+        for i in 0..45 {
+            let title = format!("Playlist {i}");
+            elements.push(json!({"element_token": format!("s1:{idx}"), "role": "AXRow", "label": title, "actions": ["press"], "frame": {"x": 10, "y": 80 + i*14, "w": 180, "h": 14}}));
+            idx += 1;
+            elements.push(json!({"element_token": format!("s1:{idx}"), "role": "AXCell", "label": "", "frame": {"x": 10, "y": 80 + i*14, "w": 180, "h": 14}}));
+            idx += 1;
+            elements.push(json!({"element_token": format!("s1:{idx}"), "role": "AXButton", "label": title, "actions": ["press"], "frame": {"x": 10, "y": 80 + i*14, "w": 180, "h": 14}}));
+            idx += 1;
+            elements.push(json!({"element_token": format!("s1:{idx}"), "role": "AXImage", "label": "pin"}));
+            idx += 1;
+            elements.push(json!({"element_token": format!("s1:{idx}"), "role": "AXStaticText", "label": "プレイリスト"}));
+            idx += 1;
+            elements.push(json!({"element_token": format!("s1:{idx}"), "role": "AXStaticText", "label": "•"}));
+            idx += 1;
+        }
+        // Deep main-pane track #3 past raw node 280 + an identical-coordinate AXColumn mirror!
+        let track3_idx = idx;
+        elements.push(json!({
+            "element_token": format!("s1:{track3_idx}"),
+            "role": "AXButton",
+            "label": "Miley の Mouth to Mouth を再生",
+            "actions": ["press"],
+            "frame": {"x": 320, "y": 420, "w": 40, "h": 40}
+        }));
+        idx += 1;
+        elements.push(json!({
+            "element_token": format!("s1:{idx}"),
+            "role": "AXButton",
+            "label": "Miley の Mouth to Mouth を再生",
+            "actions": ["press"],
+            "frame": {"x": 321, "y": 420, "w": 40, "h": 40}
+        }));
+
+        let structured = json!({
+            "snapshot_id": "s1",
+            "app_name": "Spotify",
+            "elements": elements
+        });
+        let table = extract_candidates_from_window_state(&structured, None, MAX_CANDIDATES);
+        assert!(table.candidates.len() <= MAX_CANDIDATES);
+        // 45 deduplicated playlist buttons + 1 deduplicated track #3 button = 46!
+        assert_eq!(table.candidates.len(), 46);
+        let track3_hits: Vec<_> = table
+            .candidates
+            .iter()
+            .filter(|c| c.label.contains("Mouth to Mouth"))
+            .collect();
+        assert_eq!(track3_hits.len(), 1, "AXColumn mirror must be deduplicated");
+        assert_eq!(track3_hits[0].native_ref, format!("s1:{track3_idx}"));
     }
 }

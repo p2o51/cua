@@ -399,18 +399,27 @@ fn agent_instructions() -> String {
         ""
     };
 
-    format!(
-        r#"cua-driver: background GUI automation. No shell: for non-GUI outcomes use an app API/SDK, CLI or filesystem and read the result back there.
+    #[cfg(feature = "decision")]
+    let decision_line = if crate::decision_tools::enabled() {
+        "\n\nFast path: prefer `run_intent_plan` (`same_view_group`, `policy.pacing:\"turbo\"`, `verify`) for multi-step native GUI tasks, `decide_window` for quick checks."
+    } else {
+        ""
+    };
+    #[cfg(not(feature = "decision"))]
+    let decision_line = "";
 
-1. `list_windows({{app:"Name"}})` or `launch_app` for `pid` and `window_id`.
+    format!(
+        r#"cua-driver: background GUI automation. No shell: for non-GUI outcomes use an app API/SDK, CLI or filesystem and read the result back there.{decision_line}
+
+1. `list_windows({{app:"Name"}})`/`launch_app` for `pid`, `window_id`.
 2. Read narrowly: `get_window_state` with `query:"Save"`. Re-read with `since:"latest"`.
-3. Act by `element_token` ({tree_kind}): row `[N]` is `<snapshot_id>:N`. Pixels only for surfaces missing from the tree.
-4. Act through `run_steps({{steps:[{{tool,args}}],observe:{{}}}})`, even for one step, batching actions: stops at the first failure, returns what changed.{script_line}
+3. Act by `element_token` ({tree_kind}): `[N]` is `<snapshot_id>:N`. Pixels only if missing from tree.
+4. Batch via `run_steps({{steps:[{{tool,args}}],observe:{{}}}})`: stops on first failure, returns diff.{script_line}
 5. Verify at checkpoints, not after every action: `verify_state(pid, window_id, expect)`. `unknown` and `effect:"unverifiable"` are not success. After a dialog interrupts an action, check it happened; redo if not.
 
-Use the narrowest semantic route first: `set_window_frame` plus `list_windows` for geometry, typed browser tools for pages. Stay in the background; `delivery_mode:"foreground"` only if refused/unverifiable.
+Use the narrowest semantic route first: `set_window_frame` plus `list_windows` for geometry, typed browser tools for pages. Stay background; `delivery_mode:"foreground"` only if refused/unverifiable.
 
-Chrome/Edge/Brave page: `get_browser_state({{pid, window_id}})`, its `detail.next_call` (`browser_prepare`) if refused, then `browser_click`/`browser_type`/`browser_pointer` (hover, drag); never desktop pointer tools.
+Chrome/Edge/Brave: `get_browser_state({{pid, window_id}})`, `detail.next_call` (`browser_prepare`) if refused, then `browser_click`/`browser_type`/`browser_pointer` (hover, drag); never desktop pointer tools.
 
 `start_session` is optional; repeat a short `session` label on every call that accepts it.{permission_line}
 

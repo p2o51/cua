@@ -104,6 +104,13 @@ pub enum Command {
         digest: String,
         socket: Option<String>,
     },
+    /// `cua-driver decision-usage [--days N] [--json]` — inspect cumulative
+    /// Gemini Decision 2 token usage and estimated USD/CNY spend from the local
+    /// metadata-only ledger (`~/.cua-driver/decision_usage.jsonl`).
+    DecisionUsage {
+        days: Option<u64>,
+        json: bool,
+    },
     Status {
         socket: Option<String>,
         pid_file: Option<String>,
@@ -293,6 +300,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--label",
     // `approve-checkpoint` options.
     "--digest",
+    // `decision-usage` options.
+    "--days",
 ];
 
 /// Authorization selectors are trusted-daemon startup inputs. Direct MCP
@@ -986,6 +995,24 @@ pub fn parse_command() -> Command {
                 socket,
             }
         }
+        Some("decision-usage") => {
+            let days = match flag_value(&args, "--days") {
+                Some(raw) => match raw.trim().parse::<u64>() {
+                    Ok(v) if v > 0 => Some(v),
+                    _ => {
+                        eprintln!(
+                            "decision-usage --days expects a positive integer (got `{raw}`)"
+                        );
+                        process::exit(64);
+                    }
+                },
+                None => None,
+            };
+            Command::DecisionUsage {
+                days,
+                json: args.iter().any(|arg| arg == "--json"),
+            }
+        }
         Some("status") => Command::Status {
             socket,
             pid_file: flag_value(&args, "--pid-file"),
@@ -1364,6 +1391,7 @@ const SELF_PARSING_COMMANDS: &[&str] = &[
     "perception",
     "cursor-theme",
     "approve-checkpoint",
+    "decision-usage",
 ];
 
 /// Options a command accepts that its `cli_docs_json` entry does not list.
